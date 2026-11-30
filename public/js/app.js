@@ -5,7 +5,7 @@
   var API = window.API;
   // Bumped with the service-worker cache; logged at load so you can confirm the
   // browser is actually running the latest build (not a stale cached app.js).
-  var APP_BUILD = '1.74.0'; // keep in sync with package.json version on each release
+  var APP_BUILD = '1.75.0'; // keep in sync with package.json version on each release
   try { console.log('Cove app build ' + APP_BUILD + ' @ ' + location.host); } catch (_e) { /* no console */ }
   var IDLE_DEFAULT_MIN = 15;
   // Idle-lock delay in ms from settings; 0 (or "Never") disables auto-lock.
@@ -524,6 +524,19 @@
     unauthHandling = false;
     $('authGate').classList.add('hidden');
     $('app').classList.remove('hidden');
+    // Refresh identity now that we're authenticated — pre-login status had no
+    // user, so this is what populates state.user (and the admin panel) without a
+    // page reload after login/registration.
+    try {
+      var st = await API.status();
+      if (st) {
+        state.user = st.user || null;
+        state.multiuser = !!st.multiuser;
+        state.registration = st.registration || null;
+        if (st.instance) state.instance = st.instance;
+        if (st.csrf) API.setCsrf(st.csrf);
+      }
+    } catch (_e) { /* non-fatal; fall back to boot-time status */ }
     state.settings = await API.getSettings();
     // First run: adopt this device's timezone so server-side dates/reminders match
     // the user's wall clock out of the box (they can change it in Settings).

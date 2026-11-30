@@ -141,6 +141,30 @@ function startServer(env) {
     r = await alice2.req('GET', '/api/workspaces');
     const aliceSeesOwn = (r.json.workspaces || r.json || []).some((w) => w.id === aliceWs);
     t.eq(aliceSeesOwn, true, 'alice still sees her own workspace after re-login');
+
+    // admin can't disable their own account
+    r = await alice2.req('POST', '/api/admin/users/alice/disable', { disabled: true });
+    t.eq(r.status, 409, 'admin cannot disable their own account');
+
+    // disabling a user immediately revokes their live session
+    r = await bob.req('GET', '/api/workspaces');
+    t.eq(r.status, 200, 'bob’s session is valid before being disabled');
+    r = await alice2.req('POST', '/api/admin/users/bob/disable', { disabled: true });
+    t.eq(r.status, 200, 'admin disables bob');
+    r = await bob.req('GET', '/api/workspaces');
+    t.eq(r.status, 401, 'bob’s existing session is revoked the moment he is disabled');
+    r = await bob.req('POST', '/api/login', { username: 'bob', passphrase: 'bob passphrase x' });
+    t.eq(r.status, 401, 'a disabled user cannot log back in');
+
+    // per-IP throttle: spraying many usernames from one IP trips a 429 even
+    // though each (ip,username) bucket stays under its own limit
+    let sawIpBlock = false;
+    for (let i = 0; i < 26 && !sawIpBlock; i++) {
+      const probe = makeClient(port);
+      const rr = await probe.req('POST', '/api/login', { username: 'spray' + i, passphrase: 'nope' });
+      if (rr.status === 429) sawIpBlock = true;
+    }
+    t.ok(sawIpBlock, 'username-spray from one IP is capped by the per-IP throttle');
   } finally {
     srv.child.kill('SIGKILL');
     fs.rmSync(DATA, { recursive: true, force: true });

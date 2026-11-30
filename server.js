@@ -98,25 +98,43 @@ try { APP_VERSION = require('./package.json').version; } catch (_e) { /* ignore 
 
 // ---- session state (in-memory only; keys never touch disk) -------------
 const sessions = new Map(); // token -> { key, csrf, expires }
-const loginAttempts = new Map(); // ip -> { count, until }
+const loginAttempts = new Map(); // (ip | ip+username) -> { count, until }
+const ipAttempts = new Map();    // multi-user only: ip -> { count, until } (caps username-spray)
 
 // ---- live-sync: broadcast note-file changes to connected clients -------
-const sseClients = new Set();
+// Each SSE client is tagged with the vault directory its session unlocked, so a
+// file change is only announced to clients that own that vault. In multi-user
+// mode this keeps one user's edits (and note ids) from reaching another user.
+const sseClients = new Set(); // { res, dir }
 let sseDebounce = null;
-function broadcast(noteId) {
+let ssePending = []; // { noteId, abs }  (abs null = a change we couldn't attribute)
+function isInsideDir(dir, abs) {
+  if (!abs) return true; // unattributed change → notify everyone
+  const base = path.resolve(dir);
+  const p = path.resolve(abs);
+  return p === base || p.startsWith(base + path.sep);
+}
+function broadcast(noteId, abs) {
+  ssePending.push({ noteId: noteId || null, abs: abs || null });
   clearTimeout(sseDebounce);
   sseDebounce = setTimeout(() => {
-    const payload = `event: change\ndata: ${JSON.stringify({ noteId: noteId || null })}\n\n`;
-    for (const res of sseClients) { try { res.write(payload); } catch (_e) { sseClients.delete(res); } }
+    const batch = ssePending; ssePending = [];
+    for (const client of sseClients) {
+      let send = false; let noteId = null;
+      for (const ch of batch) { if (isInsideDir(client.dir, ch.abs)) { send = true; noteId = ch.noteId; } }
+      if (!send) continue;
+      const payload = `event: change\ndata: ${JSON.stringify({ noteId })}\n\n`;
+      try { client.res.write(payload); } catch (_e) { sseClients.delete(client); }
+    }
   }, 250);
 }
 function startWatcher() {
   try {
     fs.watch(DATA_DIR, { recursive: true }, (_event, filename) => {
-      if (!filename) return broadcast(null);
+      if (!filename) return broadcast(null, null);
       const name = String(filename).replace(/\\/g, '/');
       if (name.includes('/notes/') && name.endsWith('.json.enc')) {
-        broadcast(path.basename(name).replace('.json.enc', ''));
+        broadcast(path.basename(name).replace('.json.enc', ''), path.join(DATA_DIR, filename));
       }
     });
   } catch (_e) {
@@ -137,7 +155,7 @@ function writeViewerSafe() {
 // large file on every keystroke-save.
 let _viewerTimer = null;
 function scheduleViewerRefresh() {
-  if (!VIEWER_AUTOWRITE) return;
+  if (!VIEWER_AUTOWRITE || MULTIUSER) return; // no single global vault to render in multi-user mode
   clearTimeout(_viewerTimer);
   _viewerTimer = setTimeout(writeViewerSafe, 45000);
   if (_viewerTimer.unref) _viewerTimer.unref();
@@ -183,6 +201,42 @@ function sessionCtx(target) {
 // Per-identity login throttle key: the (direct) client IP, plus the username in
 // multi-user mode so one account's failed attempts can't lock out everyone.
 function rateKey(req, username) { return MULTIUSER ? clientIp(req) + '|' + users.normUser(username) : clientIp(req); }
+// Unlock throttle. Per-(ip,username): 5 tries → 30s. In multi-user mode a second
+// per-IP bucket (20 tries → 60s) caps an attacker spraying many usernames from
+// one address, which the per-(ip,username) bucket alone wouldn't catch.
+function loginBlocked(req, username) {
+  const now = Date.now();
+  const a = loginAttempts.get(rateKey(req, username));
+  if (a && a.until > now) return true;
+  if (MULTIUSER) { const ipa = ipAttempts.get(clientIp(req)); if (ipa && ipa.until > now) return true; }
+  return false;
+}
+function loginFail(req, username) {
+  const now = Date.now();
+  const k = rateKey(req, username);
+  const a = loginAttempts.get(k) || { count: 0, until: 0 };
+  a.count += 1; if (a.count >= 5) { a.until = now + 30 * 1000; a.count = 0; }
+  loginAttempts.set(k, a);
+  if (MULTIUSER) {
+    const ip = clientIp(req);
+    const ipa = ipAttempts.get(ip) || { count: 0, until: 0 };
+    ipa.count += 1; if (ipa.count >= 20) { ipa.until = now + 60 * 1000; ipa.count = 0; }
+    ipAttempts.set(ip, ipa);
+  }
+}
+function loginOk(req, username) {
+  loginAttempts.delete(rateKey(req, username));
+  if (MULTIUSER) ipAttempts.delete(clientIp(req));
+}
+// Immediately invalidate every live session for a user (e.g. when an admin
+// disables or removes the account) — sessions are in-memory and otherwise live
+// until their TTL.
+function revokeUserSessions(userId) {
+  if (!userId) return 0;
+  let n = 0;
+  for (const [token, s] of sessions) { if (s.userId === userId) { sessions.delete(token); n++; } }
+  return n;
+}
 function getSession(token) {
   const s = sessions.get(token);
   if (!s) return null;
@@ -390,21 +444,16 @@ const requestHandler = async (req, res) => {
     // limited like the passphrase login.
     if (pathname === '/api/webauthn/unlock' && req.method === 'POST') {
       const body = await readBody(req);
-      const ip = rateKey(req, body.username);
-      const att = loginAttempts.get(ip);
-      if (att && att.until > Date.now()) return sendJSON(res, 429, { error: 'too many attempts, try again shortly' });
+      if (loginBlocked(req, body.username)) return sendJSON(res, 429, { error: 'too many attempts, try again shortly' });
       if (!MULTIUSER && !vaultExists()) return sendJSON(res, 400, { error: 'not initialized' });
       const target = authTarget(body.username);
       const dek = (target && vaultExistsIn(target.dir))
         ? c.openBioSlot(readVaultIn(target.dir), String(body.credentialId || ''), String(body.prfSecret || '')) : null;
       if (!dek) {
-        const rec = att || { count: 0, until: 0 };
-        rec.count += 1;
-        if (rec.count >= 5) { rec.until = Date.now() + 30 * 1000; rec.count = 0; }
-        loginAttempts.set(ip, rec);
+        loginFail(req, body.username);
         return sendJSON(res, 401, { error: 'biometric unlock failed' });
       }
-      loginAttempts.delete(ip);
+      loginOk(req, body.username);
       new Store(target.dir, dek).ensureInitialized();
       const token = newSession(dek, sessionTtlMs(target.dir, dek), sessionCtx(target));
       return sendJSON(res, 200, { ok: true, csrf: sessions.get(token).csrf }, { 'Set-Cookie': sessionCookie(token, req) });
@@ -452,9 +501,7 @@ const requestHandler = async (req, res) => {
 
     if (pathname === '/api/login' && req.method === 'POST') {
       const body = await readBody(req);
-      const ip = rateKey(req, body.username);
-      const att = loginAttempts.get(ip);
-      if (att && att.until > Date.now()) return sendJSON(res, 429, { error: 'too many attempts, try again shortly' });
+      if (loginBlocked(req, body.username)) return sendJSON(res, 429, { error: 'too many attempts, try again shortly' });
       if (!MULTIUSER && !vaultExists()) return sendJSON(res, 400, { error: 'not initialized' });
       const target = authTarget(body.username);
       const pass = String(body.passphrase || '');
@@ -470,13 +517,10 @@ const requestHandler = async (req, res) => {
         }
       }
       if (!dek) {
-        const rec = att || { count: 0, until: 0 };
-        rec.count += 1;
-        if (rec.count >= 5) { rec.until = Date.now() + 30 * 1000; rec.count = 0; }
-        loginAttempts.set(ip, rec);
+        loginFail(req, body.username);
         return sendJSON(res, 401, { error: MULTIUSER ? 'incorrect username or passphrase' : 'incorrect passphrase' });
       }
-      loginAttempts.delete(ip);
+      loginOk(req, body.username);
       new Store(target.dir, dek).ensureInitialized();
       const token = newSession(dek, sessionTtlMs(target.dir, dek), sessionCtx(target));
       return sendJSON(res, 200, { ok: true, migratedRecoveryKey, csrf: sessions.get(token).csrf }, { 'Set-Cookie': sessionCookie(token, req) });
@@ -484,14 +528,16 @@ const requestHandler = async (req, res) => {
 
     if (pathname === '/api/recover' && req.method === 'POST') {
       const body = await readBody(req);
+      if (loginBlocked(req, body.username)) return sendJSON(res, 429, { error: 'too many attempts, try again shortly' });
       if (!MULTIUSER && !vaultExists()) return sendJSON(res, 400, { error: 'not initialized' });
       const target = authTarget(body.username);
-      if (!target || !vaultExistsIn(target.dir)) return sendJSON(res, 401, { error: 'invalid recovery key' });
-      const vault = readVaultIn(target.dir);
-      const dek = c.unlockWithRecovery(vault, String(body.recoveryKey || ''));
-      if (!dek) return sendJSON(res, 401, { error: 'invalid recovery key' });
+      const dek = (target && vaultExistsIn(target.dir))
+        ? c.unlockWithRecovery(readVaultIn(target.dir), String(body.recoveryKey || '')) : null;
+      if (!dek) { loginFail(req, body.username); return sendJSON(res, 401, { error: 'invalid recovery key' }); }
       const newPass = String(body.newPassphrase || '');
       if (newPass.length < 8) return sendJSON(res, 400, { error: 'new passphrase must be at least 8 characters' });
+      loginOk(req, body.username);
+      const vault = readVaultIn(target.dir);
       writeVaultIn(target.dir, c.rewrapPassphrase(vault, dek, newPass));
       const token = newSession(dek, sessionTtlMs(target.dir, dek), sessionCtx(target));
       return sendJSON(res, 200, { ok: true, csrf: sessions.get(token).csrf }, { 'Set-Cookie': sessionCookie(token, req) });
@@ -542,9 +588,10 @@ const requestHandler = async (req, res) => {
         Connection: 'keep-alive', 'X-Content-Type-Options': 'nosniff',
       });
       res.write('retry: 3000\n\n');
-      sseClients.add(res);
+      const client = { res, dir: session.dir };
+      sseClients.add(client);
       const ka = setInterval(() => { try { res.write(': ka\n\n'); } catch (_e) {} }, 25000);
-      req.on('close', () => { clearInterval(ka); sseClients.delete(res); });
+      req.on('close', () => { clearInterval(ka); sseClients.delete(client); });
       return undefined;
     }
 
@@ -566,14 +613,21 @@ const requestHandler = async (req, res) => {
       if (aseg[2] === 'users' && aseg[3] && aseg[4] === 'disable' && req.method === 'POST') {
         const uname = decodeURIComponent(aseg[3]);
         if (uname === session.username) return sendJSON(res, 409, { error: 'you can’t disable your own account' });
-        const r = users.setDisabled(DATA_DIR, uname, (await readBody(req)).disabled !== false);
+        const disable = (await readBody(req)).disabled !== false;
+        const existing = users.findUser(DATA_DIR, uname);
+        const r = users.setDisabled(DATA_DIR, uname, disable);
+        if (r && disable && existing) revokeUserSessions(existing.id); // kick them out now
         return sendJSON(res, r ? 200 : 404, r ? { ok: true, user: r } : { error: 'no such user' });
       }
       if (aseg[2] === 'users' && aseg[3] && req.method === 'DELETE') {
         const uname = decodeURIComponent(aseg[3]);
         if (uname === session.username) return sendJSON(res, 409, { error: 'you can’t remove your own account while signed in' });
-        try { const ok = users.removeUser(DATA_DIR, uname, { purge: query.purge === '1' }); return sendJSON(res, ok ? 200 : 404, ok ? { ok: true } : { error: 'no such user' }); }
-        catch (e) { return sendJSON(res, e.status || 500, { error: e.message }); }
+        const existing = users.findUser(DATA_DIR, uname);
+        try {
+          const ok = users.removeUser(DATA_DIR, uname, { purge: query.purge === '1' });
+          if (ok && existing) revokeUserSessions(existing.id);
+          return sendJSON(res, ok ? 200 : 404, ok ? { ok: true } : { error: 'no such user' });
+        } catch (e) { return sendJSON(res, e.status || 500, { error: e.message }); }
       }
       if (pathname === '/api/admin/invites' && req.method === 'GET') return sendJSON(res, 200, { invites: users.listInvites(DATA_DIR) });
       if (pathname === '/api/admin/invites' && req.method === 'POST') {
