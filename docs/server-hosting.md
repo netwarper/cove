@@ -125,7 +125,82 @@ single global vault), and only an admin can run the in-app software update.
 
 ---
 
-## 3. Hardening checklist
+## 3. Migrating a Google Drive (or Dropbox/Box) instance to a server
+
+If you've been running Cove locally with `DATA_DIR` pointed at a Google Drive
+folder, the encrypted vault already follows you between your own devices — but
+each device still needs Cove running to read it, and a phone browser can't.
+Hosting it on one always-on server gives you a single URL that works anywhere,
+while your data stays encrypted exactly as before (same passphrase, same
+recovery key — nothing is re-encrypted; you're just moving the folder).
+
+> ⚠️ **Never run two Cove servers against the same Drive folder at once.** Each
+> instance writes to the vault, and cloud sync would turn concurrent writes into
+> "conflicted copy" files and possible corruption. Pick one home for the live
+> data. Keep Drive as a *backup/sync* of a server you treat as the single
+> source of truth, or stop the desktop instance once the server is the home.
+
+### Option A — host it as a single vault (simplest, just you)
+
+Same layout, so migration is a file copy:
+
+1. **Stop** the local Cove instance (`./stop.sh`) so nothing is mid-write.
+2. **Copy** the data folder to the server. Bring only the vault — skip the
+   transient files (`instance.lock`, `instance.json`, the auto-written
+   `meeting-notes-viewer.html`, `inbox/`, any `*.tmp` or Drive "conflicted
+   copy" files):
+   ```sh
+   rsync -a --exclude 'instance.lock' --exclude 'instance.json' \
+         --exclude 'meeting-notes-viewer.html' --exclude 'inbox' \
+         --exclude '*.tmp' \
+         "/path/to/Google Drive/Cove/"  user@server:/var/lib/cove/
+   ```
+   (`vault.json`, `index.json.enc` and `ws/` are what matter.)
+3. **Run** Cove on the server over TLS, pointed at the copied folder:
+   ```sh
+   DATA_DIR=/var/lib/cove TLS_CERT=… TLS_KEY=… HOST=0.0.0.0 PORT=443 node server.js
+   ```
+   Open the site and unlock with your **existing passphrase**. Done.
+
+If you want the server's data itself backed up to Drive, install the Drive
+client *on the server* and point `DATA_DIR` at that synced folder — but it's
+then the **only** instance writing it.
+
+### Option B — import it into a multi-user server (you + others)
+
+A single-user vault and a multi-user account store identical files; they only
+live in different folders. `scripts/import-vault.js` registers a username and
+copies your vault into that account — it then unlocks with the same passphrase:
+
+1. **Stop** both the server and the local instance.
+2. **Copy** your Google Drive data folder to a local path on the server (as in
+   Option A — don't import straight from the live synced folder).
+3. **Import** it as an account (the first one imported becomes the admin):
+   ```sh
+   node scripts/import-vault.js --base /var/lib/cove --user alice \
+        --from /tmp/cove-from-drive
+   ```
+   Add `--admin` to force admin, or `--force` to overwrite an existing account.
+4. **Start** the server with `MULTIUSER=1` (section 2) and sign in as that
+   username with your original passphrase. Everyone else registers their own
+   (separate, independently encrypted) account.
+
+### "Can't I just keep it on Google Drive and reach it anywhere?"
+
+Google Drive syncs *files*, not a running server — so it makes your data
+available on devices where Cove runs, not to an arbitrary browser. To reach it
+from any device you need the server (Option A/B). Two lighter alternatives if
+you don't want a dedicated host:
+
+- **Expose your existing desktop** through a tunnel (Tailscale, Cloudflare
+  Tunnel, `ssh -R`). Your desktop stays the single writer; the tunnel provides
+  the TLS URL. Reachable only while that machine is on.
+- **Read-only on the go:** the offline viewer (`meeting-notes-viewer.html`) that
+  Cove keeps in `DATA_DIR` opens on your phone straight from the Drive app and
+  decrypts on-device with your passphrase — no server needed, but it's
+  read-only and omits inline images (download the full one from the app).
+
+## 4. Hardening checklist
 
 - **TLS always** when exposed (section 1). Cove refuses plaintext network binds.
 - **Firewall** everything except the TLS port (443). If you use a reverse proxy,
@@ -140,7 +215,7 @@ single global vault), and only an admin can run the in-app software update.
 - **Updates:** run behind a process manager (systemd, pm2) so the server comes
   back after a reboot or an in-app update/restart.
 
-## 4. Environment variables
+## 5. Environment variables
 
 | Variable        | Purpose |
 |-----------------|---------|
