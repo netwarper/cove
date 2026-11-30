@@ -77,16 +77,23 @@
       <h1><img src="/icon.svg" class="brand-logo" alt=""> Cove</h1>
       <p id="authSubtitle" class="muted"></p>
       <form id="authForm">
+        <label id="authUserLabel" for="username" class="hidden">Username</label>
+        <input id="username" type="text" autocomplete="username" placeholder="Username" class="hidden" autocapitalize="none" spellcheck="false">
         <label id="authLabel" for="passphrase">Passphrase</label>
         <input id="passphrase" type="password" autocomplete="current-password" placeholder="Your passphrase" required>
         <input id="passphrase2" type="password" autocomplete="new-password" placeholder="Confirm passphrase" class="hidden">
+        <input id="inviteCode" type="text" placeholder="Invite code" autocomplete="off" class="hidden" autocapitalize="none" spellcheck="false">
         <div id="authError" class="auth-error hidden" role="alert"></div>
         <button id="authSubmit" type="submit">Unlock</button>
       </form>
 
+      <button id="toggleRegister" class="link-btn auth-link hidden" type="button">Create an account</button>
+
       <button id="bioUnlockBtn" class="bio-unlock hidden" type="button">🔒 Unlock with biometrics</button>
 
       <form id="recoverForm" class="hidden">
+        <label id="recoverUserLabel" for="recoverUsername" class="hidden">Username</label>
+        <input id="recoverUsername" type="text" placeholder="Username" autocomplete="username" class="hidden" autocapitalize="none" spellcheck="false">
         <label for="recoveryKeyInput">Recovery key</label>
         <input id="recoveryKeyInput" type="text" placeholder="xxxx-xxxx-xxxx-xxxx-…" autocomplete="off">
         <label for="recoverNewPass">New passphrase</label>
@@ -514,6 +521,18 @@
     <div class="modal hidden" id="accountModal">
       <h3>⚙️ Settings</h3>
       <div class="acct-grid">
+      <div class="acct-block hidden" id="adminBlock">
+        <h4>👤 Accounts (admin)</h4>
+        <p class="muted tiny">This is a multi-user server. Each account has its own separate, encrypted vault — you can manage who has access, but never read anyone else's notes.</p>
+        <div id="adminRegInfo" class="tiny muted"></div>
+        <div id="adminUsers" class="admin-users tiny"></div>
+        <div class="admin-invite-row">
+          <button id="mintInviteBtn" class="sm">Create invite link</button>
+          <button id="refreshUsersBtn" class="sm">Refresh</button>
+        </div>
+        <div id="adminInvite" class="tiny hidden"></div>
+        <div id="adminMsg" class="tiny muted"></div>
+      </div>
       <div class="acct-block">
         <h4>Change passphrase</h4>
         <input id="oldPass" type="password" placeholder="Current passphrase" autocomplete="current-password">

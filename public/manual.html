@@ -538,6 +538,8 @@ sync with Alex next tue 3pm</code></pre>
         <p>The app serves the freshest files on reload; a hard refresh clears any cached shell. Installed PWAs update on next launch.</p>
         <h3>Is anything sent to the cloud?</h3>
         <p>No — not unless you deliberately sync the data folder or configure the Slack integrations. There are no analytics and no third-party runtime dependencies.</p>
+        <h3>Can I run Cove on a server instead of locally?</h3>
+        <p>Yes. You can host Cove so it's reachable from your other devices — over <b>TLS only</b> (built-in HTTPS, or behind a Caddy/nginx reverse proxy). Because unlocking happens on the server, your passphrase travels to it, so Cove <b>refuses to start exposed on a network over plain HTTP</b>. You can keep the single-vault model (just you, from anywhere) or turn on <b>multi-user mode</b>, where each person gets their own username and a <b>separately encrypted vault</b> — nobody can read anyone else's notes. The first account created is the administrator, who manages accounts and invite links in <b>⚙ Settings → Accounts</b>. Full setup, hardening checklist and environment variables are in <code>docs/server-hosting.md</code>.</p>
         <p class="backtop"><a href="#intro">↑ Back to top</a></p>
       </section>
     </main>

@@ -5,7 +5,7 @@
   var API = window.API;
   // Bumped with the service-worker cache; logged at load so you can confirm the
   // browser is actually running the latest build (not a stale cached app.js).
-  var APP_BUILD = '1.73.0'; // keep in sync with package.json version on each release
+  var APP_BUILD = '1.74.0'; // keep in sync with package.json version on each release
   try { console.log('Cove app build ' + APP_BUILD + ' @ ' + location.host); } catch (_e) { /* no console */ }
   var IDLE_DEFAULT_MIN = 15;
   // Idle-lock delay in ms from settings; 0 (or "Never") disables auto-lock.
@@ -197,6 +197,9 @@
     state.initialized = st.initialized;
     state.instance = st.instance || null;
     state.bio = st.bio || { enrolled: false, credentials: [] };
+    state.multiuser = !!st.multiuser;
+    state.registration = st.registration || null;
+    state.user = st.user || null; // { username, admin } when authenticated
     if (st.csrf) API.setCsrf(st.csrf);
     if (st.authenticated) return startApp();
     showAuth(st.initialized);
@@ -281,20 +284,57 @@
   $('serverDownCached').addEventListener('click', openOfflineReader);
   $('orBack').addEventListener('click', function () { $('offlineReader').classList.add('hidden'); });
 
+  // In multi-user mode login and registration both exist, so a local toggle
+  // (not the server's `initialized`) decides which the form is showing.
+  var authRegisterMode = false;
+  // Whether this auth attempt is creating a vault/account vs unlocking one.
+  function authIsRegister() {
+    var firstRun = !state.initialized;
+    return state.multiuser ? (firstRun || authRegisterMode) : firstRun;
+  }
   function showAuth(initialized) {
     $('app').classList.add('hidden');
     $('authGate').classList.remove('hidden');
     $('authForm').classList.remove('hidden');
     $('recoverForm').classList.add('hidden');
-    $('authSubtitle').textContent = initialized
-      ? 'Enter your passphrase to unlock your notes.'
-      : 'Welcome! Create a passphrase to encrypt your notes.';
-    $('authLabel').textContent = initialized ? 'Passphrase' : 'Create passphrase';
-    $('authSubmit').textContent = initialized ? 'Unlock' : 'Create vault';
-    $('passphrase2').classList.toggle('hidden', initialized);
-    $('toggleRecover').classList.toggle('hidden', !initialized);
+    var mu = !!state.multiuser;
+    var firstRun = !initialized;
+    // An invite link (/#invite=CODE) drops the visitor straight into register mode.
+    var inviteFromUrl = (/[#&]invite=([^&]+)/.exec(location.hash) || [])[1];
+    if (mu && inviteFromUrl && !firstRun) authRegisterMode = true;
+    var register = mu ? (firstRun || authRegisterMode) : firstRun;
+
+    $('username').classList.toggle('hidden', !mu);
+    $('authUserLabel').classList.toggle('hidden', !mu);
+    $('passphrase2').classList.toggle('hidden', !register);
+    // invite code is needed only to self-register on an invite-only server (the
+    // very first/admin account never needs one).
+    var needInvite = mu && register && !firstRun && state.registration === 'invite';
+    $('inviteCode').classList.toggle('hidden', !needInvite);
+
+    if (mu) {
+      $('authSubtitle').textContent = firstRun
+        ? 'Set up the first account — it will be the administrator.'
+        : (register ? 'Create your account — your notes get their own encrypted vault.' : 'Sign in to your account.');
+    } else {
+      $('authSubtitle').textContent = initialized
+        ? 'Enter your passphrase to unlock your notes.'
+        : 'Welcome! Create a passphrase to encrypt your notes.';
+    }
+    $('authLabel').textContent = register ? 'Create passphrase' : 'Passphrase';
+    $('authSubmit').textContent = register ? (mu ? 'Create account' : 'Create vault') : (mu ? 'Log in' : 'Unlock');
+
+    // "Create an account" ↔ "Log in" toggle — only when the server allows new
+    // self-registration (open or invite) and at least one account already exists.
+    var canRegister = mu && !firstRun && (state.registration === 'open' || state.registration === 'invite');
+    var tr = $('toggleRegister');
+    tr.classList.toggle('hidden', !canRegister);
+    tr.textContent = authRegisterMode ? 'Have an account? Log in' : 'Create an account';
+    $('toggleRecover').classList.toggle('hidden', register);
+
     $('passphrase').value = ''; $('passphrase2').value = '';
-    var canBio = !!(state.bio && state.bio.enrolled) && initialized && !!window.PublicKeyCredential && bioHostOk();
+    $('inviteCode').value = inviteFromUrl ? decodeURIComponent(inviteFromUrl) : '';
+    var canBio = !!(state.bio && state.bio.enrolled) && !register && !!window.PublicKeyCredential && bioHostOk();
     $('bioUnlockBtn').classList.toggle('hidden', !canBio);
   }
 
@@ -302,16 +342,20 @@
     e.preventDefault();
     var err = $('authError'); err.classList.add('hidden');
     var pass = $('passphrase').value;
+    var mu = !!state.multiuser;
+    var username = mu ? $('username').value.trim() : null;
     try {
-      if (!state.initialized) {
+      if (authIsRegister()) {
+        if (mu && !username) throw new Error('Choose a username.');
         if (pass.length < 8) throw new Error('Passphrase must be at least 8 characters.');
         if (pass !== $('passphrase2').value) throw new Error('Passphrases do not match.');
-        var r = await API.setup(pass);
+        var r = mu ? await API.register(username, pass, $('inviteCode').value.trim()) : await API.setup(pass);
         if (r.csrf) API.setCsrf(r.csrf);
         await startApp();
         if (r.recoveryKey) showRecovery(r.recoveryKey);
       } else {
-        var lr = await API.login(pass);
+        if (mu && !username) throw new Error('Enter your username.');
+        var lr = await API.login(pass, username);
         if (lr.csrf) API.setCsrf(lr.csrf);
         await startApp();
         if (lr.migratedRecoveryKey) showRecovery(lr.migratedRecoveryKey, 'Your vault was upgraded to envelope encryption. Save this new recovery key.');
@@ -319,15 +363,25 @@
     } catch (ex) { err.textContent = ex.message; err.classList.remove('hidden'); }
   });
 
+  $('toggleRegister').addEventListener('click', function () {
+    authRegisterMode = !authRegisterMode;
+    $('authError').classList.add('hidden');
+    showAuth(state.initialized);
+  });
+
   $('toggleRecover').addEventListener('click', function () {
     $('authForm').classList.toggle('hidden');
+    $('toggleRegister').classList.add('hidden');
     $('recoverForm').classList.toggle('hidden');
+    // the recovery form needs a username too on a multi-user server
+    $('recoverUsername').classList.toggle('hidden', !state.multiuser);
+    $('recoverUserLabel').classList.toggle('hidden', !state.multiuser);
   });
   $('recoverForm').addEventListener('submit', async function (e) {
     e.preventDefault();
     var err = $('recoverError'); err.classList.add('hidden');
     try {
-      var r = await API.recover($('recoveryKeyInput').value.trim(), $('recoverNewPass').value);
+      var r = await API.recover($('recoveryKeyInput').value.trim(), $('recoverNewPass').value, state.multiuser ? $('recoverUsername').value.trim() : null);
       if (r.csrf) API.setCsrf(r.csrf);
       await startApp();
     } catch (ex) { err.textContent = ex.message; err.classList.remove('hidden'); }
@@ -3264,7 +3318,8 @@
   function openAccount(focusStt) {
     $('acctMsg').textContent = '';
     var inst = state.instance || {};
-    $('instanceInfo').innerHTML = '<b>' + esc(inst.name || 'Cove') + '</b> · server v' + esc(inst.version || '') + ' · app build ' + esc(APP_BUILD) +
+    $('instanceInfo').innerHTML = (state.multiuser && state.user ? 'Signed in as <b>' + esc(state.user.username) + '</b>' + (state.user.admin ? ' (admin)' : '') + '<br>' : '') +
+      '<b>' + esc(inst.name || 'Cove') + '</b> · server v' + esc(inst.version || '') + ' · app build ' + esc(APP_BUILD) +
       (scriptsOutOfSync()
         ? '<br><span class="warn">⚠ editor.js is cached at build ' + esc(editorBuild()) + ' — click <b>Force refresh</b> to clear cached scripts.</span> <button type="button" id="forceRefreshBtn" class="btn-sm">Force refresh</button>'
         : '') +
@@ -3291,6 +3346,7 @@
     renderBioSettings();
     renderInboxSettings();
     renderSlackSettings();
+    renderAdminSettings();
     loadStatsInto();
     loadDataDir();
     openModal('accountModal');
@@ -3568,6 +3624,72 @@
     try { var r = await API.regenerateRecovery(); closeModals(); showRecovery(r.recoveryKey); } catch (ex) { acctMsg(ex.message, true); }
   });
   function acctMsg(s, isErr) { var el = $('acctMsg'); el.textContent = s; el.style.color = isErr ? 'var(--danger)' : 'var(--muted)'; }
+
+  // ---- admin panel (multi-user server) ----
+  function renderAdminSettings() {
+    var block = $('adminBlock'); if (!block) return;
+    var isAdmin = !!(state.multiuser && state.user && state.user.admin);
+    block.classList.toggle('hidden', !isAdmin);
+    if (!isAdmin) return;
+    $('adminMsg').textContent = '';
+    $('adminInvite').classList.add('hidden');
+    loadAdminUsers();
+  }
+  async function loadAdminUsers() {
+    var box = $('adminUsers'); box.textContent = 'Loading…';
+    try {
+      var r = await API.adminUsers();
+      var reg = r.registration || 'closed';
+      $('adminRegInfo').textContent = 'Registration: ' + reg + (
+        reg === 'invite' ? ' — new users need an invite you create below.'
+          : reg === 'open' ? ' — anyone who can reach the server can self-register.'
+            : ' — nobody can self-register; create an invite to add someone.');
+      box.innerHTML = '';
+      (r.users || []).forEach(function (u) {
+        var row = document.createElement('div');
+        row.className = 'admin-user-row';
+        var me = state.user && u.username === state.user.username;
+        var label = document.createElement('span');
+        label.innerHTML = '<b>' + esc(u.username) + '</b>' + (u.admin ? ' <span class="muted">(admin)</span>' : '') +
+          (u.disabled ? ' <span class="warn">(disabled)</span>' : '') + (me ? ' <span class="muted">— you</span>' : '');
+        row.appendChild(label);
+        if (!me) {
+          var actions = document.createElement('span');
+          actions.className = 'admin-user-actions';
+          var dis = document.createElement('button'); dis.className = 'btn-sm'; dis.textContent = u.disabled ? 'Enable' : 'Disable';
+          dis.addEventListener('click', function () { adminDisable(u.username, !u.disabled); });
+          var del = document.createElement('button'); del.className = 'btn-sm'; del.textContent = 'Remove';
+          del.addEventListener('click', function () { adminRemove(u.username); });
+          actions.appendChild(dis); actions.appendChild(del); row.appendChild(actions);
+        }
+        box.appendChild(row);
+      });
+    } catch (ex) { box.textContent = 'Could not load accounts: ' + ((ex && ex.message) || 'error'); }
+  }
+  async function adminDisable(username, disabled) {
+    try { await API.adminDisableUser(username, disabled); loadAdminUsers(); }
+    catch (ex) { $('adminMsg').textContent = ex.message; }
+  }
+  async function adminRemove(username) {
+    if (!(await dialog.confirm('Remove account “' + username + '”? They will no longer be able to sign in. Their encrypted data folder is kept on the server unless you also delete it in the next step.', { okText: 'Remove account' }))) return;
+    var purge = await dialog.confirm('Also permanently DELETE “' + username + '”’s encrypted data from disk? This cannot be undone.', { okText: 'Delete data too', cancelText: 'Keep the data' });
+    try { await API.adminRemoveUser(username, purge); loadAdminUsers(); $('adminMsg').textContent = 'Removed ' + username + (purge ? ' (data deleted).' : ' (data kept).'); }
+    catch (ex) { $('adminMsg').textContent = ex.message; }
+  }
+  if ($('mintInviteBtn')) {
+    $('mintInviteBtn').addEventListener('click', async function () {
+      try {
+        var r = await API.adminCreateInvite(24 * 7); // 7-day invite
+        var link = location.origin + '/#invite=' + encodeURIComponent(r.invite.code);
+        var el = $('adminInvite');
+        el.innerHTML = 'Invite created (valid 7 days). Share this link or code:<br><code class="invite-code">' + esc(r.invite.code) + '</code><br><button type="button" id="copyInviteBtn" class="btn-sm">Copy link</button>';
+        el.classList.remove('hidden');
+        var cp = $('copyInviteBtn');
+        if (cp) cp.addEventListener('click', function () { try { navigator.clipboard.writeText(link); cp.textContent = 'Copied ✓'; } catch (_e) {} });
+      } catch (ex) { $('adminMsg').textContent = ex.message; }
+    });
+  }
+  if ($('refreshUsersBtn')) $('refreshUsersBtn').addEventListener('click', loadAdminUsers);
 
   // Font size
   $('fontSize').addEventListener('input', function () {

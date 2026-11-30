@@ -24,6 +24,7 @@ const crypto = require('crypto');
 const c = require('./lib/crypto');
 const store = require('./lib/store');
 const config = require('./lib/config');
+const users = require('./lib/users');
 const backup = require('./lib/backup');
 const viewer = require('./lib/viewer');
 const transcribe = require('./lib/transcribe');
@@ -52,6 +53,37 @@ const HOST = CFG.host;
 const MAX_BODY = parseInt(process.env.MAX_BODY, 10) || 32 * 1024 * 1024;
 const SESSION_TTL = (parseInt(process.env.SESSION_TTL, 10) || 240) * 60 * 1000;
 const COOKIE_SECURE = (process.env.COOKIE_SECURE || 'auto').toLowerCase();
+// ---- server / network hardening ----------------------------------------
+// Built-in TLS: point TLS_CERT + TLS_KEY at a PEM certificate (chain) and its
+// private key to serve HTTPS directly — no reverse proxy needed. Otherwise Cove
+// serves HTTP and expects a TLS-terminating proxy (Caddy/nginx) in front.
+const TLS_CERT = process.env.TLS_CERT ? path.resolve(process.env.TLS_CERT) : null;
+const TLS_KEY = process.env.TLS_KEY ? path.resolve(process.env.TLS_KEY) : null;
+const TLS_ENABLED = !!(TLS_CERT && TLS_KEY);
+// Trust X-Forwarded-* only when a proxy you control sets them. Off by default,
+// so a direct client can't spoof the scheme (to flip Secure cookies) or its IP
+// (to dodge the login rate limit).
+const TRUST_PROXY = /^(1|true|on|yes)$/i.test(process.env.TRUST_PROXY || '');
+// Binding to a non-loopback address over plaintext would send passphrases and
+// notes in the clear. Refuse that unless TLS covers it (direct or via a trusted
+// proxy) or the operator explicitly opts in.
+const ALLOW_INSECURE = /^(1|true|on|yes)$/i.test(process.env.ALLOW_INSECURE || '');
+// Send HSTS once we believe traffic is TLS-protected (direct TLS, or a proxy
+// setup that marks cookies Secure). Harmless over plain HTTP (browsers ignore).
+const HSTS = (TLS_ENABLED || COOKIE_SECURE === 'always') ? 'max-age=31536000; includeSubDomains' : null;
+// Multi-user server mode: each person has their own username + private vault
+// under DATA_DIR/users/<id>/. Off by default (one local vault at DATA_DIR).
+const MULTIUSER = /^(1|true|on|yes)$/i.test(process.env.MULTIUSER || '');
+// Who may create accounts once the first (admin) user exists: 'closed' (admins
+// mint invites / nobody self-registers), 'invite' (valid invite required), or
+// 'open' (anyone can register). Only meaningful when MULTIUSER is on.
+const REGISTRATION = (() => { const r = (process.env.REGISTRATION || 'closed').toLowerCase(); return ['closed', 'invite', 'open'].includes(r) ? r : 'closed'; })();
+// A loopback bind is reachable only from this machine; anything else (0.0.0.0,
+// ::, a LAN/public IP) exposes Cove on the network.
+function isLoopbackHost(h) {
+  h = String(h || '').trim().toLowerCase();
+  return h === '127.0.0.1' || h === 'localhost' || h === '::1' || h.startsWith('127.');
+}
 const AUTO_BACKUP_DIR = process.env.AUTO_BACKUP_DIR ? path.resolve(process.env.AUTO_BACKUP_DIR) : null;
 const AUTO_BACKUP_HOURS = parseFloat(process.env.AUTO_BACKUP_HOURS) || 24;
 const AUTO_BACKUP_KEEP = parseInt(process.env.AUTO_BACKUP_KEEP, 10) || 7;
@@ -118,16 +150,39 @@ function validTtlMinutes(m) {
 }
 // Effective session TTL: a per-vault setting (encrypted index) overrides the
 // SESSION_TTL env default. Read once at session creation using the unlocked key.
-function sessionTtlMs(key) {
-  try { return validTtlMinutes(new Store(DATA_DIR, key).getSettings().sessionTtlMinutes) || SESSION_TTL; }
+function sessionTtlMs(dir, key) {
+  try { return validTtlMinutes(new Store(dir, key).getSettings().sessionTtlMinutes) || SESSION_TTL; }
   catch (_e) { return SESSION_TTL; }
 }
-function newSession(key, ttlMs) {
+// A session binds an unlocked DEK to the vault directory it opened. In local
+// mode that's DATA_DIR; in multi-user mode it's the user's private dir, so every
+// authenticated request is scoped to (and can only decrypt) that user's data.
+function newSession(key, ttlMs, ctx) {
+  ctx = ctx || {};
   const ttl = ttlMs || SESSION_TTL;
   const token = c.randomToken();
-  sessions.set(token, { key, csrf: c.randomToken(), expires: Date.now() + ttl, ttl });
+  sessions.set(token, {
+    key, csrf: c.randomToken(), expires: Date.now() + ttl, ttl,
+    dir: ctx.dir || DATA_DIR, userId: ctx.userId || null, username: ctx.username || null, admin: !!ctx.admin,
+  });
   return token;
 }
+// Resolve which vault a pre-auth request targets, and the user behind it. Local
+// mode → the single global vault at DATA_DIR. Multi-user → the named user's
+// private dir, or null when there's no such enabled user.
+function authTarget(username) {
+  if (!MULTIUSER) return { dir: DATA_DIR, user: null };
+  const u = users.findUser(DATA_DIR, username);
+  if (!u || u.disabled) return null;
+  return { dir: users.userDir(DATA_DIR, u), user: u };
+}
+function sessionCtx(target) {
+  const u = target.user;
+  return u ? { dir: target.dir, userId: u.id, username: u.username, admin: !!u.admin } : { dir: target.dir };
+}
+// Per-identity login throttle key: the (direct) client IP, plus the username in
+// multi-user mode so one account's failed attempts can't lock out everyone.
+function rateKey(req, username) { return MULTIUSER ? clientIp(req) + '|' + users.normUser(username) : clientIp(req); }
 function getSession(token) {
   const s = sessions.get(token);
   if (!s) return null;
@@ -137,13 +192,21 @@ function getSession(token) {
 }
 
 // ---- vault helpers -----------------------------------------------------
-function vaultExists() { return fs.existsSync(VAULT_PATH); }
-function readVault() { return JSON.parse(fs.readFileSync(VAULT_PATH, 'utf8')).vault; }
-function writeVault(v) {
-  const tmp = VAULT_PATH + '.tmp';
+// Vault I/O is directory-scoped so a per-user vault (multi-user mode) and the
+// single global vault (local mode) share one code path.
+function vaultPathIn(dir) { return path.join(dir, 'vault.json'); }
+function vaultExistsIn(dir) { return fs.existsSync(vaultPathIn(dir)); }
+function readVaultIn(dir) { return JSON.parse(fs.readFileSync(vaultPathIn(dir), 'utf8')).vault; }
+function writeVaultIn(dir, v) {
+  const p = vaultPathIn(dir);
+  const tmp = p + '.tmp';
   fs.writeFileSync(tmp, JSON.stringify({ vault: v }, null, 2));
-  fs.renameSync(tmp, VAULT_PATH);
+  fs.renameSync(tmp, p);
 }
+// Back-compat shims for the single global vault at DATA_DIR.
+function vaultExists() { return vaultExistsIn(DATA_DIR); }
+function readVault() { return readVaultIn(DATA_DIR); }
+function writeVault(v) { return writeVaultIn(DATA_DIR, v); }
 
 // ---- helpers -----------------------------------------------------------
 const MIME = {
@@ -165,6 +228,7 @@ function send(res, status, body, headers = {}) {
       "worker-src 'self' blob:; object-src 'none'; " +
       "base-uri 'none'; form-action 'self'; frame-ancestors 'none'",
   };
+  if (HSTS) base['Strict-Transport-Security'] = HSTS;
   res.writeHead(status, Object.assign(base, headers));
   res.end(body);
 }
@@ -236,13 +300,21 @@ function inboundToken(req, raw) {
   try { const j = JSON.parse(raw); if (j && j.token) return String(j.token); } catch (_e) { /* ignore */ }
   const m = /(?:^|&)token=([^&]*)/.exec(String(raw || '')); return m ? decodeURIComponent(m[1]) : '';
 }
-function clientIp(req) { return (req.socket && req.socket.remoteAddress) || 'unknown'; }
+function clientIp(req) {
+  if (TRUST_PROXY) {
+    const xff = req.headers['x-forwarded-for'];
+    if (xff) return String(xff).split(',')[0].trim(); // left-most hop = original client
+  }
+  return (req.socket && req.socket.remoteAddress) || 'unknown';
+}
 function todayStr() { const d = new Date(); const p = (n) => String(n).padStart(2, '0'); return d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate()); }
 
 function isSecureReq(req) {
   if (COOKIE_SECURE === 'always') return true;
   if (COOKIE_SECURE === 'never') return false;
-  return (req.socket && req.socket.encrypted) || (req.headers['x-forwarded-proto'] === 'https');
+  if (req.socket && req.socket.encrypted) return true; // native TLS
+  if (TRUST_PROXY && req.headers['x-forwarded-proto'] === 'https') return true; // behind a trusted TLS proxy
+  return false;
 }
 function sessionCookie(token, req) {
   const secure = isSecureReq(req) ? '; Secure' : '';
@@ -271,7 +343,7 @@ function serveStatic(req, res, pathname) {
 }
 
 // ---- request router ----------------------------------------------------
-const server = http.createServer(async (req, res) => {
+const requestHandler = async (req, res) => {
   // WHATWG URL API (url.parse is deprecated — DEP0169). The base is a dummy;
   // only pathname + query are used.
   let reqUrl;
@@ -287,18 +359,28 @@ const server = http.createServer(async (req, res) => {
     if (pathname === '/api/health' && req.method === 'GET') {
       // `app` + `name` let another launch detect that THIS application (and
       // which instance) is already serving this port, for a graceful start.
-      return sendJSON(res, 200, { ok: true, app: 'meeting-notes', name: CFG.name, version: APP_VERSION, initialized: vaultExists() });
+      const initialized = MULTIUSER ? users.countUsers(DATA_DIR) > 0 : vaultExists();
+      return sendJSON(res, 200, { ok: true, app: 'meeting-notes', name: CFG.name, version: APP_VERSION, initialized, multiuser: MULTIUSER });
     }
 
     if (pathname === '/api/status' && req.method === 'GET') {
       const cookies = parseCookies(req);
       const s = getSession(cookies.mn_session);
+      // In multi-user mode "initialized" means at least one account exists (so a
+      // fresh server shows first-user registration); the per-user vault/bio only
+      // exist once a session has unlocked one, so bio is resolved from the
+      // session's own vault dir. In local mode it's the single global vault.
+      const initialized = MULTIUSER ? users.countUsers(DATA_DIR) > 0 : vaultExists();
       let bio = { enrolled: false, credentials: [] };
-      if (vaultExists()) { try { const v = readVault(); bio = { enrolled: (v.bio || []).length > 0, credentials: c.listBioSlots(v) }; } catch (_e) { /* ignore */ } }
+      const bioDir = s ? s.dir : (MULTIUSER ? null : DATA_DIR);
+      if (bioDir && vaultExistsIn(bioDir)) { try { const v = readVaultIn(bioDir); bio = { enrolled: (v.bio || []).length > 0, credentials: c.listBioSlots(v) }; } catch (_e) { /* ignore */ } }
       return sendJSON(res, 200, {
-        initialized: vaultExists(), authenticated: !!s, csrf: s ? s.csrf : null,
+        initialized, authenticated: !!s, csrf: s ? s.csrf : null,
         bio,
-        instance: { name: CFG.name, url: CFG.url, domain: CFG.domain, version: APP_VERSION, dataDir: DATA_DIR, dataDirEnv: !!DATA_DIR_ENV, sessionTtlDefaultMin: Math.round(SESSION_TTL / 60000) },
+        multiuser: MULTIUSER,
+        registration: MULTIUSER ? REGISTRATION : null,
+        user: s ? { username: s.username, admin: !!s.admin } : null,
+        instance: { name: CFG.name, url: CFG.url, domain: CFG.domain, version: APP_VERSION, dataDir: MULTIUSER ? null : DATA_DIR, dataDirEnv: !!DATA_DIR_ENV, sessionTtlDefaultMin: Math.round(SESSION_TTL / 60000), multiuser: MULTIUSER },
       });
     }
 
@@ -307,12 +389,14 @@ const server = http.createServer(async (req, res) => {
     // unwraps the DEK from the matching bio slot and starts a session. Rate-
     // limited like the passphrase login.
     if (pathname === '/api/webauthn/unlock' && req.method === 'POST') {
-      const ip = clientIp(req);
+      const body = await readBody(req);
+      const ip = rateKey(req, body.username);
       const att = loginAttempts.get(ip);
       if (att && att.until > Date.now()) return sendJSON(res, 429, { error: 'too many attempts, try again shortly' });
-      if (!vaultExists()) return sendJSON(res, 400, { error: 'not initialized' });
-      const body = await readBody(req);
-      const dek = c.openBioSlot(readVault(), String(body.credentialId || ''), String(body.prfSecret || ''));
+      if (!MULTIUSER && !vaultExists()) return sendJSON(res, 400, { error: 'not initialized' });
+      const target = authTarget(body.username);
+      const dek = (target && vaultExistsIn(target.dir))
+        ? c.openBioSlot(readVaultIn(target.dir), String(body.credentialId || ''), String(body.prfSecret || '')) : null;
       if (!dek) {
         const rec = att || { count: 0, until: 0 };
         rec.count += 1;
@@ -321,12 +405,14 @@ const server = http.createServer(async (req, res) => {
         return sendJSON(res, 401, { error: 'biometric unlock failed' });
       }
       loginAttempts.delete(ip);
-      new Store(DATA_DIR, dek).ensureInitialized();
-      const token = newSession(dek, sessionTtlMs(dek));
+      new Store(target.dir, dek).ensureInitialized();
+      const token = newSession(dek, sessionTtlMs(target.dir, dek), sessionCtx(target));
       return sendJSON(res, 200, { ok: true, csrf: sessions.get(token).csrf }, { 'Set-Cookie': sessionCookie(token, req) });
     }
 
+    // First-run setup of the single local vault (local mode only).
     if (pathname === '/api/setup' && req.method === 'POST') {
+      if (MULTIUSER) return sendJSON(res, 400, { error: 'this is a multi-user server — register an account instead' });
       if (vaultExists()) return sendJSON(res, 409, { error: 'already initialized' });
       const body = await readBody(req);
       const pass = String(body.passphrase || '');
@@ -334,53 +420,85 @@ const server = http.createServer(async (req, res) => {
       const { vault, dek, recoveryKey } = c.createVault(pass);
       writeVault(vault);
       new Store(DATA_DIR, dek).ensureInitialized();
-      const token = newSession(dek, sessionTtlMs(dek));
+      const token = newSession(dek, sessionTtlMs(DATA_DIR, dek));
       return sendJSON(res, 200, { ok: true, recoveryKey, csrf: sessions.get(token).csrf }, { 'Set-Cookie': sessionCookie(token, req) });
     }
 
+    // Create a new account + its own private vault (multi-user mode only).
+    if (pathname === '/api/register' && req.method === 'POST') {
+      if (!MULTIUSER) return sendJSON(res, 400, { error: 'registration is only available on a multi-user server' });
+      const body = await readBody(req);
+      const first = users.countUsers(DATA_DIR) === 0; // very first account bootstraps the admin
+      const invite = String(body.invite || '').trim();
+      if (!first) {
+        if (REGISTRATION === 'closed') return sendJSON(res, 403, { error: 'registration is closed — ask an admin for an invite link' });
+        if (REGISTRATION === 'invite' && !users.inviteValid(DATA_DIR, invite)) return sendJSON(res, 403, { error: 'a valid invite is required to register' });
+      }
+      const username = String(body.username || '');
+      if (!users.validUsername(username)) return sendJSON(res, 400, { error: 'username must be 2–32 characters: letters, digits, dot, dash or underscore' });
+      const pass = String(body.passphrase || '');
+      if (pass.length < 8) return sendJSON(res, 400, { error: 'passphrase must be at least 8 characters' });
+      let user;
+      try { user = users.createUser(DATA_DIR, username); }
+      catch (e) { return sendJSON(res, e.status || 400, { error: e.message }); }
+      const dir = users.userDir(DATA_DIR, user);
+      const { vault, dek, recoveryKey } = c.createVault(pass);
+      writeVaultIn(dir, vault);
+      new Store(dir, dek).ensureInitialized();
+      if (!first && REGISTRATION === 'invite') users.markInviteUsed(DATA_DIR, invite, user.username);
+      const token = newSession(dek, sessionTtlMs(dir, dek), sessionCtx({ dir, user }));
+      return sendJSON(res, 200, { ok: true, recoveryKey, admin: user.admin, csrf: sessions.get(token).csrf }, { 'Set-Cookie': sessionCookie(token, req) });
+    }
+
     if (pathname === '/api/login' && req.method === 'POST') {
-      const ip = clientIp(req);
+      const body = await readBody(req);
+      const ip = rateKey(req, body.username);
       const att = loginAttempts.get(ip);
       if (att && att.until > Date.now()) return sendJSON(res, 429, { error: 'too many attempts, try again shortly' });
-      if (!vaultExists()) return sendJSON(res, 400, { error: 'not initialized' });
-      const body = await readBody(req);
+      if (!MULTIUSER && !vaultExists()) return sendJSON(res, 400, { error: 'not initialized' });
+      const target = authTarget(body.username);
       const pass = String(body.passphrase || '');
-      let vault = readVault();
       let dek = null;
       let migratedRecoveryKey = null;
-      if (vault.version === 1) {
-        const mig = store.migrateVaultV1(DATA_DIR, vault, pass);
-        if (mig) { writeVault(mig.vault); dek = mig.dek; migratedRecoveryKey = mig.recoveryKey; }
-      } else {
-        dek = c.unlockVault(vault, pass);
+      if (target && vaultExistsIn(target.dir)) {
+        const vault = readVaultIn(target.dir);
+        if (vault.version === 1) {
+          const mig = store.migrateVaultV1(target.dir, vault, pass);
+          if (mig) { writeVaultIn(target.dir, mig.vault); dek = mig.dek; migratedRecoveryKey = mig.recoveryKey; }
+        } else {
+          dek = c.unlockVault(vault, pass);
+        }
       }
       if (!dek) {
         const rec = att || { count: 0, until: 0 };
         rec.count += 1;
         if (rec.count >= 5) { rec.until = Date.now() + 30 * 1000; rec.count = 0; }
         loginAttempts.set(ip, rec);
-        return sendJSON(res, 401, { error: 'incorrect passphrase' });
+        return sendJSON(res, 401, { error: MULTIUSER ? 'incorrect username or passphrase' : 'incorrect passphrase' });
       }
       loginAttempts.delete(ip);
-      new Store(DATA_DIR, dek).ensureInitialized();
-      const token = newSession(dek, sessionTtlMs(dek));
+      new Store(target.dir, dek).ensureInitialized();
+      const token = newSession(dek, sessionTtlMs(target.dir, dek), sessionCtx(target));
       return sendJSON(res, 200, { ok: true, migratedRecoveryKey, csrf: sessions.get(token).csrf }, { 'Set-Cookie': sessionCookie(token, req) });
     }
 
     if (pathname === '/api/recover' && req.method === 'POST') {
-      if (!vaultExists()) return sendJSON(res, 400, { error: 'not initialized' });
       const body = await readBody(req);
-      const vault = readVault();
+      if (!MULTIUSER && !vaultExists()) return sendJSON(res, 400, { error: 'not initialized' });
+      const target = authTarget(body.username);
+      if (!target || !vaultExistsIn(target.dir)) return sendJSON(res, 401, { error: 'invalid recovery key' });
+      const vault = readVaultIn(target.dir);
       const dek = c.unlockWithRecovery(vault, String(body.recoveryKey || ''));
       if (!dek) return sendJSON(res, 401, { error: 'invalid recovery key' });
       const newPass = String(body.newPassphrase || '');
       if (newPass.length < 8) return sendJSON(res, 400, { error: 'new passphrase must be at least 8 characters' });
-      writeVault(c.rewrapPassphrase(vault, dek, newPass));
-      const token = newSession(dek, sessionTtlMs(dek));
+      writeVaultIn(target.dir, c.rewrapPassphrase(vault, dek, newPass));
+      const token = newSession(dek, sessionTtlMs(target.dir, dek), sessionCtx(target));
       return sendJSON(res, 200, { ok: true, csrf: sessions.get(token).csrf }, { 'Set-Cookie': sessionCookie(token, req) });
     }
 
     if (pathname === '/api/restore' && req.method === 'POST') {
+      if (MULTIUSER) return sendJSON(res, 400, { error: 'restore-into-empty-vault is disabled on a multi-user server; restore from inside an account via import instead' });
       if (vaultExists()) return sendJSON(res, 409, { error: 'refusing to restore over an initialized vault' });
       const body = await readBody(req);
       const out = store.restoreBundle(DATA_DIR, body.bundle);
@@ -393,6 +511,7 @@ const server = http.createServer(async (req, res) => {
     // any encrypted data (no DEK), so a leaked token only lets someone add a
     // to-do, never read your notes.
     if (pathname === '/api/inbox' && req.method === 'POST') {
+      if (MULTIUSER) return sendJSON(res, 404, { error: 'the shared inbox endpoint is disabled on a multi-user server' });
       if (!process.env.INBOX_TOKEN) return sendJSON(res, 404, { error: 'inbox HTTP endpoint is disabled (set INBOX_TOKEN to enable)' });
       const raw = await readRawBody(req);
       if (!safeEqual(inboundToken(req, raw), process.env.INBOX_TOKEN)) return sendJSON(res, 401, { error: 'bad inbox token' });
@@ -429,16 +548,50 @@ const server = http.createServer(async (req, res) => {
       return undefined;
     }
 
-    const s = new Store(DATA_DIR, session.key);
+    // Scoped to THIS session's vault: in local mode DATA_DIR, in multi-user mode
+    // the signed-in user's private dir. The DEK only decrypts that vault's data.
+    const s = new Store(session.dir, session.key);
 
     if (pathname === '/api/logout' && req.method === 'POST') {
       sessions.delete(cookies.mn_session);
       return sendJSON(res, 200, { ok: true }, { 'Set-Cookie': 'mn_session=; HttpOnly; Path=/; Max-Age=0; SameSite=Strict' });
     }
 
+    // ---- admin (multi-user): manage accounts + invite links ----
+    // Every admin route requires multi-user mode AND an admin session.
+    if (pathname.startsWith('/api/admin/')) {
+      if (!MULTIUSER || !session.admin) return sendJSON(res, 403, { error: 'admin only' });
+      const aseg = pathname.split('/').filter(Boolean); // ['api','admin',...]
+      if (pathname === '/api/admin/users' && req.method === 'GET') return sendJSON(res, 200, { users: users.listUsers(DATA_DIR), registration: REGISTRATION });
+      if (aseg[2] === 'users' && aseg[3] && aseg[4] === 'disable' && req.method === 'POST') {
+        const uname = decodeURIComponent(aseg[3]);
+        if (uname === session.username) return sendJSON(res, 409, { error: 'you can’t disable your own account' });
+        const r = users.setDisabled(DATA_DIR, uname, (await readBody(req)).disabled !== false);
+        return sendJSON(res, r ? 200 : 404, r ? { ok: true, user: r } : { error: 'no such user' });
+      }
+      if (aseg[2] === 'users' && aseg[3] && req.method === 'DELETE') {
+        const uname = decodeURIComponent(aseg[3]);
+        if (uname === session.username) return sendJSON(res, 409, { error: 'you can’t remove your own account while signed in' });
+        try { const ok = users.removeUser(DATA_DIR, uname, { purge: query.purge === '1' }); return sendJSON(res, ok ? 200 : 404, ok ? { ok: true } : { error: 'no such user' }); }
+        catch (e) { return sendJSON(res, e.status || 500, { error: e.message }); }
+      }
+      if (pathname === '/api/admin/invites' && req.method === 'GET') return sendJSON(res, 200, { invites: users.listInvites(DATA_DIR) });
+      if (pathname === '/api/admin/invites' && req.method === 'POST') {
+        const inv = users.createInvite(DATA_DIR, session.username, parseFloat((await readBody(req)).ttlHours) || 0);
+        return sendJSON(res, 200, { ok: true, invite: inv });
+      }
+      if (aseg[2] === 'invites' && aseg[3] && req.method === 'DELETE') {
+        const ok = users.revokeInvite(DATA_DIR, decodeURIComponent(aseg[3]));
+        return sendJSON(res, ok ? 200 : 404, ok ? { ok: true } : { error: 'no such invite' });
+      }
+      return sendJSON(res, 404, { error: 'unknown admin route' });
+    }
+
     // Where the encrypted data lives, and how it was chosen. Lets the UI show
-    // the active path and explain when it is pinned by a DATA_DIR env var.
+    // the active path and explain when it is pinned by a DATA_DIR env var. The
+    // physical layout is server-managed in multi-user mode, so it's not exposed.
     if (pathname === '/api/datadir' && req.method === 'GET') {
+      if (MULTIUSER) return sendJSON(res, 200, { multiuser: true, source: 'multiuser' });
       const pointer = config.readDataDirPointer(__dirname);
       const source = DATA_DIR_ENV ? 'env' : (pointer ? 'pointer' : 'default');
       return sendJSON(res, 200, {
@@ -452,6 +605,11 @@ const server = http.createServer(async (req, res) => {
     }
 
     // ---- self-update: fast-forward the local checkout from GitHub ----
+    // Updating the server code is an operator action; in multi-user mode only an
+    // admin may do it (a regular user must not restart everyone's server).
+    if (pathname.startsWith('/api/update') && MULTIUSER && !session.admin) {
+      return sendJSON(res, 403, { error: 'only an admin can update the server' });
+    }
     // Read-only check (does a `git fetch`, reports how far behind origin we are).
     if (pathname === '/api/update/check' && req.method === 'GET') {
       return sendJSON(res, 200, await update.status(__dirname, true));
@@ -475,6 +633,7 @@ const server = http.createServer(async (req, res) => {
     // an open vault live would risk corrupting locks, watchers and in-flight
     // writes. The existing data is left in place; the user copies/moves it.
     if (pathname === '/api/datadir' && req.method === 'PUT') {
+      if (MULTIUSER) return sendJSON(res, 403, { error: 'the data location is managed by the server administrator in multi-user mode' });
       if (DATA_DIR_ENV) return sendJSON(res, 409, { error: 'data directory is pinned by the DATA_DIR environment variable; unset it to change the location from here' });
       const body = await readBody(req);
       const wanted = String(body.path || '').trim();
@@ -494,17 +653,17 @@ const server = http.createServer(async (req, res) => {
 
     if (pathname === '/api/passphrase' && req.method === 'POST') {
       const body = await readBody(req);
-      const vault = readVault();
+      const vault = readVaultIn(session.dir);
       if (!c.unlockVault(vault, String(body.oldPassphrase || ''))) return sendJSON(res, 401, { error: 'current passphrase is incorrect' });
       const np = String(body.newPassphrase || '');
       if (np.length < 8) return sendJSON(res, 400, { error: 'new passphrase must be at least 8 characters' });
-      writeVault(c.rewrapPassphrase(vault, session.key, np));
+      writeVaultIn(session.dir, c.rewrapPassphrase(vault, session.key, np));
       return sendJSON(res, 200, { ok: true });
     }
 
     if (pathname === '/api/recovery/regenerate' && req.method === 'POST') {
-      const rot = c.rotateRecovery(readVault(), session.key);
-      writeVault(rot.vault);
+      const rot = c.rotateRecovery(readVaultIn(session.dir), session.key);
+      writeVaultIn(session.dir, rot.vault);
       return sendJSON(res, 200, { ok: true, recoveryKey: rot.recoveryKey });
     }
 
@@ -513,23 +672,23 @@ const server = http.createServer(async (req, res) => {
     if (pathname === '/api/webauthn/enroll' && req.method === 'POST') {
       const body = await readBody(req);
       if (!body.credentialId || !body.prfSecret) return sendJSON(res, 400, { error: 'missing credential or PRF secret' });
-      const vault = c.addBioSlot(readVault(), session.key, {
+      const vault = c.addBioSlot(readVaultIn(session.dir), session.key, {
         credentialId: String(body.credentialId), prfSecret: String(body.prfSecret),
         prfSalt: String(body.prfSalt || ''), label: String(body.label || 'This device'),
       });
-      writeVault(vault);
+      writeVaultIn(session.dir, vault);
       return sendJSON(res, 200, { ok: true, credentials: c.listBioSlots(vault) });
     }
 
     if (pathname === '/api/webauthn/remove' && req.method === 'POST') {
       const body = await readBody(req);
-      const vault = c.removeBioSlot(readVault(), String(body.id || ''));
-      writeVault(vault);
+      const vault = c.removeBioSlot(readVaultIn(session.dir), String(body.id || ''));
+      writeVaultIn(session.dir, vault);
       return sendJSON(res, 200, { ok: true, credentials: c.listBioSlots(vault) });
     }
 
     if (pathname === '/api/backup' && req.method === 'GET') {
-      const bundle = store.exportBundle(DATA_DIR);
+      const bundle = store.exportBundle(session.dir);
       return send(res, 200, JSON.stringify(bundle), {
         'Content-Type': 'application/json; charset=utf-8',
         'Content-Disposition': `attachment; filename="meeting-notes-backup-${Date.now()}.json"`,
@@ -537,9 +696,9 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (pathname === '/api/viewer' && req.method === 'GET') {
-      const data = new Store(DATA_DIR, session.key).buildViewerData();
+      const data = new Store(session.dir, session.key).buildViewerData();
       const html = viewer.renderHTML(data);
-      try { viewer.writeViewer(DATA_DIR, data); } catch (_e) { /* also drop a copy in DATA_DIR to sync */ }
+      try { viewer.writeViewer(session.dir, data); } catch (_e) { /* also drop a copy to sync */ }
       return send(res, 200, html, {
         'Content-Type': 'text/html; charset=utf-8',
         'Content-Disposition': `attachment; filename="${viewer.OUTPUT_NAME}"`,
@@ -556,7 +715,22 @@ const server = http.createServer(async (req, res) => {
     const extra = (status === 409 && err.current) ? { current: err.current } : {};
     sendJSON(res, status, Object.assign({ error: err.message || 'internal error' }, extra));
   }
-});
+};
+
+// Serve HTTPS directly when a cert+key are configured, else plain HTTP (expects
+// a TLS-terminating proxy in front if exposed to a network).
+let server;
+if (TLS_ENABLED) {
+  try {
+    server = require('https').createServer({ cert: fs.readFileSync(TLS_CERT), key: fs.readFileSync(TLS_KEY) }, requestHandler);
+  } catch (e) {
+    console.error('\n  TLS is misconfigured: ' + e.message);
+    console.error('  Check TLS_CERT and TLS_KEY point at a readable PEM certificate and private key.\n');
+    process.exit(1);
+  }
+} else {
+  server = http.createServer(requestHandler);
+}
 
 // ---- API routes (authenticated) ---------------------------------------
 async function route(s, req, res, pathname, query, session) {
@@ -739,6 +913,8 @@ Usage: node server.js [options]
   --help                  Show this help.
 
 Environment: DATA_DIR, PORT, HOST, DOMAIN, MAX_BODY, SESSION_TTL, COOKIE_SECURE.
+  Server hosting: TLS_CERT, TLS_KEY (built-in HTTPS), TRUST_PROXY, ALLOW_INSECURE,
+  MULTIUSER, REGISTRATION (closed|invite|open). See docs/server-hosting.md.
 `);
     return true;
   }
@@ -854,16 +1030,37 @@ function startServer() {
     process.exit(1);
   }
 
+  // Safety gate: never expose Cove on a network over plaintext. Binding to a
+  // non-loopback address sends the passphrase (and everything else) over the
+  // wire, so require TLS — served directly, or terminated by a trusted proxy —
+  // unless the operator has explicitly accepted the risk.
+  const exposed = !isLoopbackHost(HOST);
+  const tlsCovered = TLS_ENABLED || TRUST_PROXY || COOKIE_SECURE === 'always';
+  if (exposed && !tlsCovered && !ALLOW_INSECURE) {
+    console.error(`\n  Refusing to start: binding to ${HOST}:${PORT} exposes Cove on the network over plain HTTP.`);
+    console.error('  Your passphrase and notes would travel unencrypted. Pick one:');
+    console.error('    • Serve TLS directly:          TLS_CERT=/path/fullchain.pem TLS_KEY=/path/privkey.pem');
+    console.error('    • Terminate TLS at a proxy:    TRUST_PROXY=1 COOKIE_SECURE=always  (behind Caddy/nginx)');
+    console.error('    • Override (NOT recommended):  ALLOW_INSECURE=1');
+    console.error('  See docs/server-hosting.md.\n');
+    process.exit(1);
+  }
+
   server.listen(PORT, HOST, () => {
     config.writeLock(DATA_DIR, PORT);
     startWatcher();
     startAutoBackup();
     if (VIEWER_AUTOWRITE) setTimeout(writeViewerSafe, 3000).unref(); // drop a fresh offline copy shortly after boot
-    console.log(`\n  Cove ${APP_VERSION} running at  ${CFG.url}`);
-    if (CFG.domain) console.log(`  (also reachable at        http://${HOST}:${PORT})`);
+    const scheme = TLS_ENABLED ? 'https' : 'http';
+    const shownUrl = TLS_ENABLED ? CFG.url.replace(/^http:/, 'https:') : CFG.url;
+    console.log(`\n  Cove ${APP_VERSION} running at  ${shownUrl}`);
+    if (CFG.domain) console.log(`  (also reachable at        ${scheme}://${HOST}:${PORT})`);
     console.log(`  Data directory:           ${DATA_DIR}`);
+    console.log(`  Mode:                     ${MULTIUSER ? 'multi-user (per-account vaults)' : 'single local vault'}${MULTIUSER ? ` · registration: ${REGISTRATION}` : ''}`);
+    console.log(`  Transport:                ${TLS_ENABLED ? 'built-in TLS' : (TRUST_PROXY ? 'HTTP behind a trusted TLS proxy' : 'HTTP (loopback only)')}`);
+    if (exposed && !tlsCovered) console.log('  ⚠ exposed on the network WITHOUT TLS (ALLOW_INSECURE) — do not use for real data.');
     if (AUTO_BACKUP_DIR) console.log(`  Auto-backup:              every ${AUTO_BACKUP_HOURS}h → ${AUTO_BACKUP_DIR} (keep ${AUTO_BACKUP_KEEP})`);
-    if (VIEWER_AUTOWRITE) console.log(`  Offline viewer:           ${path.join(DATA_DIR, viewer.OUTPUT_NAME)} (open on any device; unlock with your passphrase)`);
+    if (VIEWER_AUTOWRITE && !MULTIUSER) console.log(`  Offline viewer:           ${path.join(DATA_DIR, viewer.OUTPUT_NAME)} (open on any device; unlock with your passphrase)`);
     console.log(`  (encrypted at rest — set DATA_DIR to a Drive/Box/Dropbox folder to sync)\n`);
   });
 
