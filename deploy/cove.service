@@ -1,0 +1,56 @@
+# systemd unit for a hosted Cove instance (Linux).
+#
+# Install:
+#   sudo useradd --system --home /opt/cove --shell /usr/sbin/nologin cove   # service account
+#   sudo cp -r <this repo> /opt/cove/app && sudo chown -R cove:cove /opt/cove
+#   sudo mkdir -p /etc/cove && sudo cp /opt/cove/app/.env.example /etc/cove/cove.env
+#   sudo chown root:cove /etc/cove/cove.env && sudo chmod 640 /etc/cove/cove.env
+#   # edit /etc/cove/cove.env: set DATA_DIR, TLS_* (or TRUST_PROXY+COOKIE_SECURE), etc.
+#   sudo install -d -o cove -g cove /var/lib/cove          # the DATA_DIR
+#   sudo cp /opt/cove/app/deploy/cove.service /etc/systemd/system/cove.service
+#   sudo systemctl daemon-reload && sudo systemctl enable --now cove
+#   journalctl -u cove -f                                   # watch the log
+#
+# Updating: an admin can use the in-app "Check for updates" to pull the new
+# code, then restart with `sudo systemctl restart cove` (under systemd, prefer
+# that over the in-app "Restart server", which is for the self-managed launcher).
+
+[Unit]
+Description=Cove (encrypted meeting notes)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=cove
+Group=cove
+WorkingDirectory=/opt/cove/app
+EnvironmentFile=/etc/cove/cove.env
+# Run the server in the foreground so systemd supervises it directly (NOT the
+# detached ./start.sh launcher).
+ExecStart=/usr/bin/node server.js
+Restart=on-failure
+RestartSec=2
+
+# Binding to 443 as a non-root user:
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+
+# Sandboxing — the service only needs to write its data dir (and TLS dir if used).
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectControlGroups=true
+ProtectKernelModules=true
+ProtectKernelTunables=true
+RestrictSUIDSGID=true
+RestrictNamespaces=true
+LockPersonality=true
+MemoryDenyWriteExecute=false
+ReadWritePaths=/var/lib/cove
+# If you keep encrypted backups elsewhere, add that path too:
+# ReadWritePaths=/var/lib/cove /var/backups/cove
+
+[Install]
+WantedBy=multi-user.target

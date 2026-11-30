@@ -185,6 +185,14 @@ copies your vault into that account — it then unlocks with the same passphrase
    username with your original passphrase. Everyone else registers their own
    (separate, independently encrypted) account.
 
+Steps 2–3 in one command (stages a clean copy, then imports):
+
+```sh
+scripts/migrate-from-drive.sh \
+  --from "/Users/me/Library/CloudStorage/GoogleDrive-me@x.com/My Drive/Cove" \
+  --user me --base /var/lib/cove --admin
+```
+
 ### "Can't I just keep it on Google Drive and reach it anywhere?"
 
 Google Drive syncs *files*, not a running server — so it makes your data
@@ -215,7 +223,31 @@ you don't want a dedicated host:
 - **Updates:** run behind a process manager (systemd, pm2) so the server comes
   back after a reboot or an in-app update/restart.
 
-## 5. Environment variables
+## 5. Running as a service (systemd)
+
+So Cove comes back after a reboot or a crash, run it under a process manager.
+A ready-to-edit unit is in `deploy/cove.service` (and `.env.example` is a
+starting point for `/etc/cove/cove.env`). In short:
+
+```sh
+sudo useradd --system --home /opt/cove --shell /usr/sbin/nologin cove
+sudo cp -r <this repo> /opt/cove/app && sudo chown -R cove:cove /opt/cove
+sudo mkdir -p /etc/cove && sudo cp /opt/cove/app/.env.example /etc/cove/cove.env
+sudo chown root:cove /etc/cove/cove.env && sudo chmod 640 /etc/cove/cove.env   # edit it
+sudo install -d -o cove -g cove /var/lib/cove                                   # DATA_DIR
+sudo cp /opt/cove/app/deploy/cove.service /etc/systemd/system/cove.service
+sudo systemctl daemon-reload && sudo systemctl enable --now cove
+journalctl -u cove -f
+```
+
+The unit runs `node server.js` in the foreground (systemd supervises it — not
+the detached `./start.sh` launcher), restarts on failure, grants
+`CAP_NET_BIND_SERVICE` for port 443, and sandboxes the process so it can only
+write its data directory. Under systemd, update with the in-app **Check for
+updates** and then `sudo systemctl restart cove` (prefer that over the in-app
+**Restart server**, which targets the self-managed launcher).
+
+## 6. Environment variables
 
 | Variable        | Purpose |
 |-----------------|---------|
