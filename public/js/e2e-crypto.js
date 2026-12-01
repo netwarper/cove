@@ -1,0 +1,193 @@
+'use strict';
+
+/*
+ * e2e-crypto — client-side (zero-knowledge) crypto core for Cove.
+ *
+ * This is the foundation for an end-to-end-encrypted mode in which the SERVER
+ * never sees the passphrase, the data-encryption key, or any plaintext — it
+ * only ever stores and serves opaque ciphertext. All key derivation and all
+ * encrypt/decrypt happens here, in the browser, using the Web Crypto API only
+ * (no dependencies). The same module runs under Node's webcrypto for tests.
+ *
+ * Design (mirrors Cove's server-side envelope model, but browser-side):
+ *
+ *   passphrase --PBKDF2(600k,SHA-256,salt)--> masterBits (never leaves client)
+ *        masterBits --HKDF "cove/enc/v1"--> encKey   (wraps the DEK; stays here)
+ *        masterBits --HKDF "cove/auth/v1"--> authHash (the ONLY thing sent to
+ *                                                      the server, to log in)
+ *   DEK = 32 random bytes, generated here, wrapped by encKey (and by a
+ *   recovery key) into the vault descriptor. Notes/index/etc. are AES-256-GCM
+ *   encrypted with the DEK.
+ *
+ * The server stores the vault descriptor (wrapped DEK + KDF params) and a
+ * server-side hash of authHash as the login verifier. Because authHash is
+ * PBKDF2-derived and distinct from encKey, a server that holds authHash still
+ * cannot derive encKey or the DEK, and so cannot read any note.
+ *
+ * NOTE: this module is not yet wired into the running app — see
+ * docs/zero-knowledge-design.md for the phased plan.
+ */
+
+(function (root, factory) {
+  const mod = factory();
+  if (typeof module !== 'undefined' && module.exports) module.exports = mod;
+  if (typeof window !== 'undefined') window.CoveE2E = mod;
+})(typeof self !== 'undefined' ? self : this, function () {
+  // Web Crypto, from the browser global or Node's webcrypto (for tests).
+  const webcrypto = (typeof globalThis !== 'undefined' && globalThis.crypto && globalThis.crypto.subtle)
+    ? globalThis.crypto
+    : (typeof require === 'function' ? require('crypto').webcrypto : null);
+  if (!webcrypto || !webcrypto.subtle) throw new Error('Web Crypto API is not available');
+  const subtle = webcrypto.subtle;
+
+  const VERSION = 1;
+  const PBKDF2_ITERS = 600000; // OWASP 2023 floor for PBKDF2-HMAC-SHA256
+  const SALT_LEN = 16;
+  const IV_LEN = 12;
+  const DEK_LEN = 32; // AES-256
+  const RECOVERY_LEN = 20; // 160 bits of recovery entropy
+
+  // ---- small encoders (Buffer under Node, btoa/atob in the browser) ----
+  const utf8 = (s) => new TextEncoder().encode(String(s));
+  function toB64(bytes) {
+    const u = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+    if (typeof Buffer !== 'undefined') return Buffer.from(u).toString('base64');
+    let bin = ''; for (let i = 0; i < u.length; i++) bin += String.fromCharCode(u[i]);
+    return btoa(bin);
+  }
+  function fromB64(b64) {
+    if (typeof Buffer !== 'undefined') return new Uint8Array(Buffer.from(b64, 'base64'));
+    const bin = atob(b64); const u = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) u[i] = bin.charCodeAt(i);
+    return u;
+  }
+  function randomBytes(n) { const b = new Uint8Array(n); webcrypto.getRandomValues(b); return b; }
+
+  // Crockford-ish base32 for a readable recovery key: XXXXX-XXXXX-XXXXX-…
+  const B32 = '0123456789ABCDEFGHJKMNPQRSTVWXYZ';
+  function toRecoveryString(bytes) {
+    let bits = 0, val = 0, out = '';
+    for (let i = 0; i < bytes.length; i++) {
+      val = (val << 8) | bytes[i]; bits += 8;
+      while (bits >= 5) { out += B32[(val >>> (bits - 5)) & 31]; bits -= 5; }
+    }
+    if (bits > 0) out += B32[(val << (5 - bits)) & 31];
+    return out.replace(/(.{5})/g, '$1-').replace(/-$/, '');
+  }
+  function fromRecoveryString(str) {
+    const clean = String(str).toUpperCase().replace(/[^0-9A-Z]/g, '').replace(/O/g, '0').replace(/[IL]/g, '1');
+    let bits = 0, val = 0; const out = [];
+    for (const ch of clean) {
+      const idx = B32.indexOf(ch); if (idx < 0) continue;
+      val = (val << 5) | idx; bits += 5;
+      if (bits >= 8) { out.push((val >>> (bits - 8)) & 255); bits -= 8; }
+    }
+    return new Uint8Array(out);
+  }
+
+  // ---- key derivation ----
+  async function deriveMasterBits(passphrase, salt, iters) {
+    const base = await subtle.importKey('raw', utf8(passphrase), 'PBKDF2', false, ['deriveBits']);
+    const bits = await subtle.deriveBits({ name: 'PBKDF2', salt, iterations: iters, hash: 'SHA-256' }, base, 256);
+    return new Uint8Array(bits);
+  }
+  async function hkdf(ikm, info, length) {
+    const base = await subtle.importKey('raw', ikm, 'HKDF', false, ['deriveBits']);
+    const bits = await subtle.deriveBits({ name: 'HKDF', hash: 'SHA-256', salt: new Uint8Array(0), info: utf8(info) }, base, (length || 32) * 8);
+    return new Uint8Array(bits);
+  }
+  async function aesKey(raw) { return subtle.importKey('raw', raw, { name: 'AES-GCM' }, false, ['encrypt', 'decrypt']); }
+
+  // encKey (wraps the DEK) + authHash (server login credential) from a secret.
+  async function splitMaster(masterBits) {
+    const encRaw = await hkdf(masterBits, 'cove/enc/v1', 32);
+    const authRaw = await hkdf(masterBits, 'cove/auth/v1', 32);
+    return { encKey: await aesKey(encRaw), authHash: toB64(authRaw) };
+  }
+
+  // ---- blob encryption with the DEK ----
+  async function encryptBytes(key, bytes) {
+    const iv = randomBytes(IV_LEN);
+    const ct = new Uint8Array(await subtle.encrypt({ name: 'AES-GCM', iv }, key, bytes));
+    return { iv: toB64(iv), ct: toB64(ct) };
+  }
+  async function decryptBytes(key, blob) {
+    const pt = await subtle.decrypt({ name: 'AES-GCM', iv: fromB64(blob.iv) }, key, fromB64(blob.ct));
+    return new Uint8Array(pt);
+  }
+  async function encryptJSON(dek, obj) { return encryptBytes(dek, utf8(JSON.stringify(obj))); }
+  async function decryptJSON(dek, blob) { return JSON.parse(new TextDecoder().decode(await decryptBytes(dek, blob))); }
+
+  // ---- vault lifecycle ----
+  // A vault descriptor is non-secret: KDF params + the DEK wrapped once per key
+  // slot. It's safe to hand to the server (and thus to store in Google Drive).
+  async function createVault(passphrase) {
+    const salt = randomBytes(SALT_LEN);
+    const master = await deriveMasterBits(passphrase, salt, PBKDF2_ITERS);
+    const { encKey, authHash } = await splitMaster(master);
+    const dekRaw = randomBytes(DEK_LEN);
+    const dek = await aesKey(dekRaw);
+
+    const recoveryBytes = randomBytes(RECOVERY_LEN);
+    const recKey = await aesKey(await hkdf(recoveryBytes, 'cove/recovery/v1', 32));
+
+    const vault = {
+      v: VERSION,
+      kdf: { alg: 'PBKDF2-SHA256', iters: PBKDF2_ITERS, salt: toB64(salt) },
+      slots: {
+        pass: await encryptBytes(encKey, dekRaw),
+        recovery: await encryptBytes(recKey, dekRaw),
+      },
+    };
+    return { vault, dek, authHash, recoveryKey: toRecoveryString(recoveryBytes) };
+  }
+
+  async function unlock(vault, passphrase) {
+    const salt = fromB64(vault.kdf.salt);
+    const master = await deriveMasterBits(passphrase, salt, vault.kdf.iters || PBKDF2_ITERS);
+    const { encKey, authHash } = await splitMaster(master);
+    let dekRaw;
+    try { dekRaw = await decryptBytes(encKey, vault.slots.pass); }
+    catch (_e) { throw new Error('incorrect passphrase'); } // GCM auth failure = wrong key
+    return { dek: await aesKey(dekRaw), authHash };
+  }
+
+  async function unlockWithRecovery(vault, recoveryKey) {
+    const recKey = await aesKey(await hkdf(fromRecoveryString(recoveryKey), 'cove/recovery/v1', 32));
+    let dekRaw;
+    try { dekRaw = await decryptBytes(recKey, vault.slots.recovery); }
+    catch (_e) { throw new Error('invalid recovery key'); }
+    return { dek: await aesKey(dekRaw) };
+  }
+
+  // Re-wrap the SAME DEK under a new passphrase (data is never re-encrypted).
+  // Needs the current DEK's raw bytes, so it takes the recovery key or re-derives
+  // via unlock; here we accept the raw DEK recovered from an unlocked slot.
+  async function changePassphrase(vault, currentPassphrase, newPassphrase) {
+    // recover dekRaw via the current passphrase
+    const salt = fromB64(vault.kdf.salt);
+    const curMaster = await deriveMasterBits(currentPassphrase, salt, vault.kdf.iters || PBKDF2_ITERS);
+    const { encKey: curEnc } = await splitMaster(curMaster);
+    let dekRaw;
+    try { dekRaw = await decryptBytes(curEnc, vault.slots.pass); }
+    catch (_e) { throw new Error('current passphrase is incorrect'); }
+    // new salt + new wrap + new authHash
+    const newSalt = randomBytes(SALT_LEN);
+    const newMaster = await deriveMasterBits(newPassphrase, newSalt, PBKDF2_ITERS);
+    const { encKey: newEnc, authHash } = await splitMaster(newMaster);
+    const next = {
+      v: VERSION,
+      kdf: { alg: 'PBKDF2-SHA256', iters: PBKDF2_ITERS, salt: toB64(newSalt) },
+      slots: Object.assign({}, vault.slots, { pass: await encryptBytes(newEnc, dekRaw) }),
+    };
+    return { vault: next, authHash };
+  }
+
+  return {
+    VERSION, PBKDF2_ITERS,
+    createVault, unlock, unlockWithRecovery, changePassphrase,
+    encryptJSON, decryptJSON, encryptBytes, decryptBytes,
+    // low-level helpers exposed for tests / callers
+    _toB64: toB64, _fromB64: fromB64, _toRecoveryString: toRecoveryString, _fromRecoveryString: fromRecoveryString,
+  };
+});
