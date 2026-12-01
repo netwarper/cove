@@ -16,9 +16,23 @@
     try { var b = new Uint8Array(8); (globalThis.crypto || require('crypto').webcrypto).getRandomValues(b); return Array.prototype.map.call(b, function (x) { return ('0' + x.toString(16)).slice(-2); }).join(''); }
     catch (_e) { return (Date.now().toString(36) + Math.random().toString(36).slice(2, 10)); }
   }
-  function newTask(text, due, id) {
-    return { id: id || randId(), text: String(text == null ? '' : text).trim(), due: due || null, done: false, createdAt: Date.now() };
+  function newTask(text, due, recur, id) {
+    return { id: id || randId(), text: String(text == null ? '' : text).trim(), due: due || null, recur: recur || null, done: false, createdAt: Date.now() };
   }
+  function pad(n) { return String(n).padStart(2, '0'); }
+  function isoUTC(dt) { return dt.getUTCFullYear() + '-' + pad(dt.getUTCMonth() + 1) + '-' + pad(dt.getUTCDate()); }
+  // The next occurrence of a YYYY-MM-DD due date for a recurrence. Monthly/yearly
+  // clamp the day to the target month's length (e.g. Jan 31 +1mo → Feb 28/29).
+  function nextDue(due, recur) {
+    if (!due || !recur || recur === 'none') return due;
+    var p = due.split('-').map(Number), y = p[0], m = p[1], d = p[2];
+    if (recur === 'daily') return isoUTC(new Date(Date.UTC(y, m - 1, d + 1)));
+    if (recur === 'weekly') return isoUTC(new Date(Date.UTC(y, m - 1, d + 7)));
+    if (recur === 'monthly') { var nm = m + 1, ny = y; if (nm > 12) { nm = 1; ny++; } var dim = new Date(Date.UTC(ny, nm, 0)).getUTCDate(); return ny + '-' + pad(nm) + '-' + pad(Math.min(d, dim)); }
+    if (recur === 'yearly') { var yy = y + 1; var dim2 = new Date(Date.UTC(yy, m, 0)).getUTCDate(); return yy + '-' + pad(m) + '-' + pad(Math.min(d, dim2)); }
+    return due;
+  }
+  var RECUR_LABEL = { daily: 'every day', weekly: 'every week', monthly: 'every month', yearly: 'every year' };
   // Which bucket an active (not done) task falls into, relative to today.
   function dueState(due, today) {
     if (!due) return 'someday';
@@ -40,5 +54,5 @@
   // Local date as YYYY-MM-DD (the client's wall clock).
   function todayStr(d) { d = d || new Date(); var p = function (n) { return String(n).padStart(2, '0'); }; return d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate()); }
 
-  return { newTask: newTask, dueState: dueState, groupTasks: groupTasks, activeCount: activeCount, todayStr: todayStr };
+  return { newTask: newTask, dueState: dueState, groupTasks: groupTasks, activeCount: activeCount, todayStr: todayStr, nextDue: nextDue, RECUR_LABEL: RECUR_LABEL };
 });

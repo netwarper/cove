@@ -43,6 +43,19 @@ try {
 
   // todayStr format
   t.ok(/^\d{4}-\d{2}-\d{2}$/.test(T.todayStr(new Date('2026-03-05T12:00:00'))), 'todayStr is YYYY-MM-DD');
+
+  // recurrence
+  t.eq(T.newTask('x', '2026-12-01', 'daily').recur, 'daily', 'newTask stores recurrence');
+  t.eq(T.nextDue('2026-12-01', null), '2026-12-01', 'no recurrence → date unchanged');
+  t.eq(T.nextDue('2026-12-01', 'daily'), '2026-12-02', 'daily advances one day');
+  t.eq(T.nextDue('2026-12-31', 'daily'), '2027-01-01', 'daily rolls over year end');
+  t.eq(T.nextDue('2026-12-01', 'weekly'), '2026-12-08', 'weekly advances seven days');
+  t.eq(T.nextDue('2026-11-28', 'weekly'), '2026-12-05', 'weekly rolls over month end');
+  t.eq(T.nextDue('2026-12-15', 'monthly'), '2027-01-15', 'monthly advances one month (and year)');
+  t.eq(T.nextDue('2026-01-31', 'monthly'), '2026-02-28', 'monthly clamps to the shorter month');
+  t.eq(T.nextDue('2026-02-28', 'yearly'), '2027-02-28', 'yearly advances one year');
+  t.eq(T.nextDue('2028-02-29', 'yearly'), '2029-02-28', 'yearly clamps Feb 29 → Feb 28 on a non-leap year');
+  t.eq(T.nextDue(null, 'daily'), null, 'no due date → nothing to advance');
 } catch (ex) {
   t.ok(false, 'unexpected exception: ' + ex.stack);
 } finally {

@@ -51,7 +51,8 @@
   .badge { background:var(--danger); color:#fff; border-radius:10px; padding:0 6px; font-size:11px; font-weight:700; margin-left:2px; }
   #tasksView .taskadd { display:flex; gap:8px; margin-top:10px; }
   #tasksView .taskadd input#taskText { flex:1; padding:8px 10px; border:1px solid var(--border); border-radius:8px; background:var(--panel2); color:var(--ink); }
-  #tasksView .taskadd input#taskDue { border:1px solid var(--border); border-radius:8px; background:var(--panel2); color:var(--ink); padding:7px; }
+  #tasksView .taskadd input#taskDue, #tasksView .taskadd select#taskRecur { border:1px solid var(--border); border-radius:8px; background:var(--panel2); color:var(--ink); padding:7px; }
+  .task-row .recur { font-size:12px; color:var(--muted); }
   #tasksView .taskadd button { border:0; border-radius:8px; background:var(--accent); color:#fff; padding:0 14px; font-weight:600; }
   #taskGroups { overflow:auto; flex:1; margin-top:12px; }
   .tgroup h3 { font-size:11px; text-transform:uppercase; letter-spacing:.04em; color:var(--muted); margin:14px 2px 6px; }
@@ -148,6 +149,13 @@
           <div class="taskadd">
             <input id="taskText" placeholder="Add a task…">
             <input id="taskDue" type="date" title="Optional due date">
+            <select id="taskRecur" title="Repeat">
+              <option value="">No repeat</option>
+              <option value="daily">Daily</option>
+              <option value="weekly">Weekly</option>
+              <option value="monthly">Monthly</option>
+              <option value="yearly">Yearly</option>
+            </select>
             <button id="addTaskBtn">Add</button>
           </div>
           <div id="taskGroups"></div>

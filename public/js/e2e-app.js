@@ -315,6 +315,7 @@
     var tx = document.createElement('span'); tx.className = 'tx'; tx.textContent = it.text || '(untitled task)';
     row.appendChild(cb); row.appendChild(tx);
     if (it.due) { var d = document.createElement('span'); d.className = 'due'; d.textContent = it.due; row.appendChild(d); }
+    if (it.recur) { var rc = document.createElement('span'); rc.className = 'recur'; rc.textContent = '↻ ' + (T.RECUR_LABEL[it.recur] || it.recur); rc.title = 'Repeats ' + (T.RECUR_LABEL[it.recur] || it.recur); row.appendChild(rc); }
     var del = document.createElement('button'); del.className = 'del'; del.textContent = '×'; del.title = 'Delete'; del.onclick = function () { deleteTask(it.id); };
     row.appendChild(del);
     return row;
@@ -337,12 +338,19 @@
   async function addTask() {
     var text = $('taskText').value.trim(); if (!text) return;
     var due = $('taskDue').value || null;
-    var task = T.newTask(text, due);
+    var recur = $('taskRecur').value || null;
+    var task = T.newTask(text, due, recur);
     await mutateTasks(function (t) { t.items.push(task); });
-    $('taskText').value = ''; $('taskDue').value = ''; renderTasks(); $('taskText').focus();
+    $('taskText').value = ''; $('taskDue').value = ''; $('taskRecur').value = ''; renderTasks(); $('taskText').focus();
   }
   async function toggleDone(id) {
-    await mutateTasks(function (t) { var it = t.items.find(function (x) { return x.id === id; }); if (it) { it.done = !it.done; it.completedAt = it.done ? Date.now() : null; } });
+    await mutateTasks(function (t) {
+      var it = t.items.find(function (x) { return x.id === id; }); if (!it) return;
+      // Completing a recurring task with a due date advances it to the next
+      // occurrence and keeps it active, instead of marking it done.
+      if (!it.done && it.recur && it.due) { it.due = T.nextDue(it.due, it.recur); }
+      else { it.done = !it.done; it.completedAt = it.done ? Date.now() : null; }
+    });
     renderTasks();
   }
   async function deleteTask(id) {

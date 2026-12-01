@@ -221,8 +221,14 @@ the server-side conveniences that depend on reading your content are the price.
   click; a 5 MB per-file cap. Binary round-trip is unit-tested (`e2e-crypto`);
   verified in a real browser: attach → persist across reload+login → download
   with exact bytes → and the file content never appears on the server's disk.
-- **Phase 3b (part 5) — remaining.** Offline viewer, task recurrence, and the
-  browser Drive backends (`drive-browser` / `drive-hybrid`).
+- **Phase 3b (part 5) — task recurrence. ✅ Done.** Tasks can repeat daily /
+  weekly / monthly / yearly; completing a recurring task advances its due date
+  to the next occurrence (monthly/yearly clamp the day to the month length) and
+  keeps it active instead of marking it done. `nextDue` lives in the pure
+  `e2e-tasks` module and is unit-tested (incl. year/month rollover and Feb-29
+  clamps); verified in a real browser.
+- **Phase 3b (part 6) — remaining.** Offline viewer and the browser Drive
+  backends (`drive-browser` / `drive-hybrid`).
 - **Phase 4 — migration + cleanup.** A tool that unlocks a server-side vault
   with the passphrase and re-encrypts it into an E2E vault; retire or clearly
   disable the features that can't survive; SRI/pinning for the delivered JS.
