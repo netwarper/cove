@@ -48,6 +48,20 @@
   .modal-bg { position:fixed; inset:0; background:rgba(0,0,0,.4); display:flex; align-items:center; justify-content:center; padding:16px; }
   .modal { background:var(--panel); border:1px solid var(--border); border-radius:12px; padding:20px; max-width:420px; }
   .modal code { display:block; background:var(--panel2); padding:10px; border-radius:8px; word-break:break-all; margin:10px 0; font-size:14px; }
+  .badge { background:var(--danger); color:#fff; border-radius:10px; padding:0 6px; font-size:11px; font-weight:700; margin-left:2px; }
+  #tasksView .taskadd { display:flex; gap:8px; margin-top:10px; }
+  #tasksView .taskadd input#taskText { flex:1; padding:8px 10px; border:1px solid var(--border); border-radius:8px; background:var(--panel2); color:var(--ink); }
+  #tasksView .taskadd input#taskDue { border:1px solid var(--border); border-radius:8px; background:var(--panel2); color:var(--ink); padding:7px; }
+  #tasksView .taskadd button { border:0; border-radius:8px; background:var(--accent); color:#fff; padding:0 14px; font-weight:600; }
+  #taskGroups { overflow:auto; flex:1; margin-top:12px; }
+  .tgroup h3 { font-size:11px; text-transform:uppercase; letter-spacing:.04em; color:var(--muted); margin:14px 2px 6px; }
+  .tgroup.overdue h3 { color:var(--danger); }
+  .task-row { display:flex; align-items:center; gap:10px; padding:8px 8px; border:1px solid var(--border); border-radius:8px; margin-bottom:6px; }
+  .task-row input[type=checkbox] { width:16px; height:16px; }
+  .task-row .tx { flex:1; }
+  .task-row.done .tx { text-decoration:line-through; color:var(--muted); }
+  .task-row .due { font-size:12px; color:var(--muted); }
+  .task-row .del { background:none; border:0; color:var(--muted); font-size:16px; }
   @media (max-width:760px){ .layout{ grid-template-columns:1fr; } .col{ display:none; } }
 </style>
 </head>
@@ -93,6 +107,7 @@
       <span class="brand"><img src="/icon.svg" width="20" height="20" alt=""> Cove</span>
       <span class="who">· <span id="whoami"></span></span>
       <span class="spacer"></span>
+      <button id="tasksBtn">Tasks <span id="taskBadge" class="badge hidden"></span></button>
       <button id="changePassBtn">Change passphrase</button>
       <button id="logoutBtn">Log out</button>
     </header>
@@ -113,6 +128,15 @@
           <textarea id="noteBody" placeholder="Write your note… (encrypted on this device before it's stored)"></textarea>
           <div class="bar"><span class="save" id="saveState"></span><button id="deleteNoteBtn">Delete</button></div>
         </div>
+        <div id="tasksView" class="edit hidden">
+          <input class="title" value="Tasks" readonly style="pointer-events:none">
+          <div class="taskadd">
+            <input id="taskText" placeholder="Add a task…">
+            <input id="taskDue" type="date" title="Optional due date">
+            <button id="addTaskBtn">Add</button>
+          </div>
+          <div id="taskGroups"></div>
+        </div>
       </div>
     </div>
   </div>
@@ -128,6 +152,7 @@
   </div>
 
   <script src="/js/e2e-crypto.js"></script>
+  <script src="/js/e2e-tasks.js"></script>
   <script src="/js/e2e-app.js"></script>
 </body>
 </html>

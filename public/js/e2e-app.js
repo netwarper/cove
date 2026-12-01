@@ -11,10 +11,11 @@
  */
 (function () {
   var E2E = window.CoveE2E;
+  var T = window.CoveE2ETasks;
   var $ = function (id) { return document.getElementById(id); };
   var esc = function (s) { return String(s == null ? '' : s).replace(/[&<>"]/g, function (c) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]; }); };
 
-  var state = { csrf: null, dek: null, username: null, index: null, indexVersion: 0, wsId: null, noteId: null, note: null, multiuser: true, registration: 'closed', initialized: false, registerMode: false };
+  var state = { csrf: null, dek: null, username: null, index: null, indexVersion: 0, wsId: null, noteId: null, note: null, multiuser: true, registration: 'closed', initialized: false, registerMode: false, tasks: null, tasksVersion: 0, viewTasks: false };
   var saveTimer = null;
 
   // ---- HTTP ----
@@ -138,7 +139,8 @@
     $('authGate').classList.add('hidden'); $('app').classList.remove('hidden');
     $('whoami').textContent = state.username;
     await loadIndex();
-    renderWorkspaces(); renderNotes(); clearEditor();
+    await loadTasks();
+    renderWorkspaces(); renderNotes(); clearEditor(); updateBadge();
   }
   async function logout() { try { await req('POST', '/api/logout'); } catch (_e) {} location.reload(); }
 
@@ -166,13 +168,14 @@
       el.appendChild(b);
     });
   }
-  function clearEditor() { state.noteId = null; state.note = null; $('noteTitle').value = ''; $('noteBody').value = ''; $('editor').classList.add('hidden'); $('noDoc').classList.remove('hidden'); }
+  function clearEditor() { state.noteId = null; state.note = null; $('noteTitle').value = ''; $('noteBody').value = ''; $('editor').classList.add('hidden'); if (!state.viewTasks) $('noDoc').classList.remove('hidden'); }
 
   async function openNote(id) {
     var b = await getBlob('note-' + id);
     if (!b) { renderNotes(); return; }
     state.note = await E2E.decryptJSON(state.dek, b);
     state.noteId = id;
+    $('tasksView').classList.add('hidden'); state.viewTasks = false;
     $('noDoc').classList.add('hidden'); $('editor').classList.remove('hidden');
     $('noteTitle').value = state.note.title || ''; $('noteBody').value = state.note.body || '';
     renderNotes();
@@ -184,6 +187,7 @@
     must(await putBlob('note-' + id, enc));
     await mutateIndex(function (ix) { ix.notes.push({ id: id, wsId: note.wsId, title: note.title, updatedAt: note.updatedAt }); });
     state.note = note; state.noteId = id;
+    $('tasksView').classList.add('hidden'); state.viewTasks = false;
     $('noDoc').classList.add('hidden'); $('editor').classList.remove('hidden');
     $('noteTitle').value = note.title; $('noteBody').value = ''; $('noteTitle').focus(); $('noteTitle').select();
     renderNotes();
@@ -213,6 +217,72 @@
     await mutateIndex(function (ix) { ix.workspaces.push({ id: id, name: name }); });
     state.wsId = id; renderWorkspaces(); renderNotes(); clearEditor();
   }
+  // ---- tasks (own encrypted blob) ----
+  async function loadTasks() {
+    var b = await getBlob('tasks');
+    if (!b) { state.tasks = { v: 1, items: [] }; state.tasksVersion = must(await putBlob('tasks', await E2E.encryptJSON(state.dek, state.tasks))).version; }
+    else { state.tasks = await E2E.decryptJSON(state.dek, b); state.tasksVersion = b.version; if (!Array.isArray(state.tasks.items)) state.tasks.items = []; }
+  }
+  async function mutateTasks(fn) {
+    fn(state.tasks);
+    var enc = await E2E.encryptJSON(state.dek, state.tasks);
+    var r = await putBlob('tasks', enc, state.tasksVersion);
+    if (r.status === 409) {
+      var fresh = await getBlob('tasks');
+      state.tasks = await E2E.decryptJSON(state.dek, fresh); state.tasksVersion = fresh.version;
+      fn(state.tasks);
+      enc = await E2E.encryptJSON(state.dek, state.tasks);
+      r = await putBlob('tasks', enc, state.tasksVersion);
+    }
+    state.tasksVersion = must(r).version;
+    updateBadge();
+  }
+  function updateBadge() {
+    var n = T.activeCount((state.tasks && state.tasks.items) || [], T.todayStr());
+    var el = $('taskBadge');
+    if (n > 0) { el.textContent = n; el.classList.remove('hidden'); } else { el.classList.add('hidden'); }
+  }
+  function taskRow(it) {
+    var row = document.createElement('div'); row.className = 'task-row' + (it.done ? ' done' : '');
+    var cb = document.createElement('input'); cb.type = 'checkbox'; cb.checked = !!it.done; cb.onchange = function () { toggleDone(it.id); };
+    var tx = document.createElement('span'); tx.className = 'tx'; tx.textContent = it.text || '(untitled task)';
+    row.appendChild(cb); row.appendChild(tx);
+    if (it.due) { var d = document.createElement('span'); d.className = 'due'; d.textContent = it.due; row.appendChild(d); }
+    var del = document.createElement('button'); del.className = 'del'; del.textContent = '×'; del.title = 'Delete'; del.onclick = function () { deleteTask(it.id); };
+    row.appendChild(del);
+    return row;
+  }
+  function renderTasks() {
+    var g = T.groupTasks((state.tasks && state.tasks.items) || [], T.todayStr());
+    var order = [['overdue', 'Overdue'], ['today', 'Today'], ['upcoming', 'Upcoming'], ['someday', 'Someday'], ['done', 'Done']];
+    var box = $('taskGroups'); box.innerHTML = ''; var any = false;
+    order.forEach(function (pair) {
+      var list = g[pair[0]]; if (!list.length) return; any = true;
+      var sec = document.createElement('div'); sec.className = 'tgroup ' + pair[0];
+      sec.innerHTML = '<h3>' + pair[1] + ' (' + list.length + ')</h3>';
+      list.forEach(function (it) { sec.appendChild(taskRow(it)); });
+      box.appendChild(sec);
+    });
+    if (!any) box.innerHTML = '<div class="empty">No tasks yet. Add one above.</div>';
+  }
+  function openTasks() { $('editor').classList.add('hidden'); $('noDoc').classList.add('hidden'); $('tasksView').classList.remove('hidden'); state.viewTasks = true; renderTasks(); }
+  function closeTasks() { $('tasksView').classList.add('hidden'); state.viewTasks = false; if (state.noteId) $('editor').classList.remove('hidden'); else $('noDoc').classList.remove('hidden'); }
+  async function addTask() {
+    var text = $('taskText').value.trim(); if (!text) return;
+    var due = $('taskDue').value || null;
+    var task = T.newTask(text, due);
+    await mutateTasks(function (t) { t.items.push(task); });
+    $('taskText').value = ''; $('taskDue').value = ''; renderTasks(); $('taskText').focus();
+  }
+  async function toggleDone(id) {
+    await mutateTasks(function (t) { var it = t.items.find(function (x) { return x.id === id; }); if (it) { it.done = !it.done; it.completedAt = it.done ? Date.now() : null; } });
+    renderTasks();
+  }
+  async function deleteTask(id) {
+    await mutateTasks(function (t) { t.items = t.items.filter(function (x) { return x.id !== id; }); });
+    renderTasks();
+  }
+
   async function changePassphrase() {
     var cur = prompt('Current passphrase:'); if (cur == null) return;
     var np = prompt('New passphrase (min 8 chars):'); if (!np) return;
@@ -240,6 +310,9 @@
     $('noteTitle').addEventListener('input', scheduleSave);
     $('noteBody').addEventListener('input', scheduleSave);
     $('noteSearch').addEventListener('input', function () { state.search = $('noteSearch').value; renderNotes(); });
+    $('tasksBtn').addEventListener('click', function () { if (state.viewTasks) closeTasks(); else openTasks(); });
+    $('addTaskBtn').addEventListener('click', addTask);
+    $('taskText').addEventListener('keydown', function (e) { if (e.key === 'Enter') { e.preventDefault(); addTask(); } });
     $('forgotLink').addEventListener('click', function () { $('authForm').classList.add('hidden'); $('toggleMode').classList.add('hidden'); $('forgotLink').classList.add('hidden'); $('recoverForm').classList.remove('hidden'); });
     $('backToLogin').addEventListener('click', function () { $('recoverForm').classList.add('hidden'); showAuth(); });
     $('recoverForm').addEventListener('submit', function (e) { e.preventDefault(); doRecover(); });

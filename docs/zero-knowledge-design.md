@@ -199,9 +199,17 @@ the server-side conveniences that depend on reading your content are the price.
   - Mode isolation is pinned by `test/mode-isolation.test.js`: a default server
     exposes no `/api/e2e` surface and keeps its normal flow; an E2E server
     disables the legacy routes and serves the ZK client shell.
-- **Phase 3b (part 2) — remaining readers.** Full-text (body) search, tasks/
-  reminders, the offline viewer, export and attachments, re-implemented
-  client-side; plus the browser Drive backends (`drive-browser` / `drive-hybrid`).
+- **Phase 3b (part 2) — tasks + reminders. ✅ Done.** A client Tasks panel
+  backed by its own DEK-encrypted `tasks` blob: add/complete/delete tasks with
+  optional due dates, grouped Overdue / Today / Upcoming / Someday / Done, with
+  a header badge counting what's due now (the "reminder"). Pure grouping/sort
+  logic lives in `public/js/e2e-tasks.js` and is unit-tested (`e2e-tasks`, 17);
+  the flow is verified in a real browser (grouping, badge, complete, and
+  persistence across reload+login). Recurrence and OS push notifications are not
+  in this slice.
+- **Phase 3b (part 3) — the rest.** Full-text (body) search, the offline viewer,
+  export and attachments, re-implemented client-side; task recurrence; and the
+  browser Drive backends (`drive-browser` / `drive-hybrid`).
 - **Phase 4 — migration + cleanup.** A tool that unlocks a server-side vault
   with the passphrase and re-encrypts it into an E2E vault; retire or clearly
   disable the features that can't survive; SRI/pinning for the delivered JS.
