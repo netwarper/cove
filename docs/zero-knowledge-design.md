@@ -88,7 +88,10 @@ same client works regardless of where the ciphertext physically lives.
 
 Mounting Drive as a filesystem (rclone / Drive for desktop) is the simplest
 "files in Drive," but it's fiddly on a server and not required. The blob
-contract above has three backends; all store **only ciphertext**:
+contract above has three Drive backends (all selectable via `E2E_STORAGE`, all
+first-class) plus plain server disk; every one stores **only ciphertext**. The
+Google Cloud OAuth client they need is set up once — see
+`docs/google-drive-setup.md`.
 
 1. **Server disk.** Blobs live under the server's `DATA_DIR`. Plainest; "in
    Drive" only if that path happens to be a Drive mount.
