@@ -151,13 +151,22 @@ the server-side conveniences that depend on reading your content are the price.
 
 - **Phase 1 — crypto core. ✅ Done.** `public/js/e2e-crypto.js` +
   `test/e2e-crypto.test.js` (19 checks). Not yet wired into the app.
-- **Phase 2 — zero-knowledge auth + a pluggable blob store.** The vault format
-  and ZK auth (register/login/passphrase-change send only `authHash`), plus the
-  blob-store adapter contract. Ships with the server-disk adapter first (behind
-  an `E2E=1` mode; the existing server-side mode stays default and untouched),
-  then the Google Drive backend (server-brokered OAuth tokens + browser-side
-  blob I/O into `appDataFolder`) so data lives in the user's own Drive with no
-  mount and no server-stored content.
+- **Phase 2a — zero-knowledge server core. ✅ Done.** `E2E=1` mode: the
+  `/api/e2e/*` protocol (prelogin → derive `authHash` → register/login send only
+  `authHash`, never the passphrase; passphrase-change pushes a re-wrapped
+  descriptor), server-side vault storage (`lib/zkvault.js`) and a pluggable
+  opaque blob store (`lib/blobstore.js`, disk backend). The server never
+  constructs a key or decrypts. Tests: `blobstore` (22), `zkvault` (13), and
+  `e2e-server` (27) — the last boots the real server, runs the whole flow with
+  `e2e-crypto` as the browser, and asserts **no plaintext (note body, title, or
+  authHash) appears anywhere on the server's disk.** The existing server-side
+  modes stay default and untouched.
+- **Phase 2b — Google Drive backends.** `E2E_STORAGE=drive-browser |
+  drive-hybrid | drive-server` implementing the same blob-store contract against
+  the Drive REST API (server-brokered OAuth + browser blob I/O, per
+  `docs/google-drive-setup.md`), so data lives in the user's own Drive with no
+  mount and no server-stored content. Needs a Google OAuth client to test live;
+  buildable/mock-testable before then.
 - **Phase 3 — move readers into the browser.** Search, tasks/reminders, the
   offline viewer, and export, re-implemented client-side against decrypted data.
 - **Phase 4 — migration + cleanup.** A tool that unlocks a server-side vault

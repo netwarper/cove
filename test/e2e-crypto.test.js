@@ -23,6 +23,9 @@ const t = harness('e2e-crypto');
 
   const opened = await E2E.unlock(made.vault, PASS);
   t.eq(opened.authHash, made.authHash, 'unlock derives the same authHash as creation (stable login credential)');
+  // deriveAuthHash (prelogin path) matches what unlock/create produce
+  t.eq(await E2E.deriveAuthHash(PASS, made.vault.kdf), made.authHash, 'deriveAuthHash matches the vault authHash (prelogin → login)');
+  t.ok((await E2E.deriveAuthHash('wrong', made.vault.kdf)) !== made.authHash, 'deriveAuthHash differs for a wrong passphrase');
   const back = await E2E.decryptJSON(opened.dek, blob);
   t.eq(back.body, note.body, 'the unlocked DEK decrypts data written by the created DEK');
 

@@ -31,6 +31,8 @@ const transcribe = require('./lib/transcribe');
 const summarize = require('./lib/summarize');
 const slack = require('./lib/slack');
 const update = require('./lib/update');
+const zkvault = require('./lib/zkvault');
+const blobstore = require('./lib/blobstore');
 const { Store } = store;
 
 // Where data lives. An explicit DATA_DIR env var always wins; otherwise a
@@ -78,6 +80,12 @@ const MULTIUSER = /^(1|true|on|yes)$/i.test(process.env.MULTIUSER || '');
 // mint invites / nobody self-registers), 'invite' (valid invite required), or
 // 'open' (anyone can register). Only meaningful when MULTIUSER is on.
 const REGISTRATION = (() => { const r = (process.env.REGISTRATION || 'closed').toLowerCase(); return ['closed', 'invite', 'open'].includes(r) ? r : 'closed'; })();
+// Zero-knowledge (end-to-end) mode: the server never derives keys or decrypts.
+// It stores the client's vault descriptor + a login verifier, and opaque
+// ciphertext blobs. Distinct, opt-in mode; the server-side-crypto modes above
+// stay the default. E2E_STORAGE selects the blob backend (disk now; Drive next).
+const E2E = /^(1|true|on|yes)$/i.test(process.env.E2E || '');
+const E2E_STORAGE = (process.env.E2E_STORAGE || 'disk').toLowerCase();
 // A loopback bind is reachable only from this machine; anything else (0.0.0.0,
 // ::, a LAN/public IP) exposes Cove on the network.
 function isLoopbackHost(h) {
@@ -408,6 +416,10 @@ const requestHandler = async (req, res) => {
 
   try {
     if (!pathname.startsWith('/api/')) return serveStatic(req, res, pathname);
+
+    // Zero-knowledge mode handles its own API surface and never falls through to
+    // the server-side-crypto routes below (no Store, no key).
+    if (E2E) return await handleE2E(req, res, pathname, query);
 
     // ---- unauthenticated endpoints ----
     if (pathname === '/api/health' && req.method === 'GET') {
@@ -787,6 +799,162 @@ if (TLS_ENABLED) {
 }
 
 // ---- API routes (authenticated) ---------------------------------------
+// ---- zero-knowledge (E2E) mode -----------------------------------------
+// A stable per-instance secret, so prelogin can return an indistinguishable
+// fake KDF salt for unknown usernames (no account enumeration).
+let E2E_SECRET = null;
+function e2eSecret() {
+  if (E2E_SECRET) return E2E_SECRET;
+  const p = path.join(DATA_DIR, 'e2e-secret');
+  try { E2E_SECRET = fs.readFileSync(p); } catch (_e) {
+    E2E_SECRET = crypto.randomBytes(32);
+    try { fs.mkdirSync(DATA_DIR, { recursive: true }); fs.writeFileSync(p, E2E_SECRET, { mode: 0o600 }); } catch (_e2) { /* best effort */ }
+  }
+  return E2E_SECRET;
+}
+function fakeKdf(username) {
+  const mac = crypto.createHmac('sha256', e2eSecret()).update('prelogin:' + users.normUser(username)).digest();
+  return { alg: 'PBKDF2-SHA256', iters: 600000, salt: mac.slice(0, 16).toString('base64') };
+}
+function e2eTarget(username) {
+  const u = users.findUser(DATA_DIR, username);
+  if (!u || u.disabled) return null;
+  return { user: u, dir: users.userDir(DATA_DIR, u) };
+}
+
+// Handles the entire /api surface in zero-knowledge mode. Never constructs a
+// Store, never holds a key — it stores the client's vault descriptor + verifier
+// and opaque ciphertext blobs.
+async function handleE2E(req, res, pathname, query) {
+  const m = req.method;
+  const seg = pathname.split('/').filter(Boolean); // ['api','e2e',...] | ['api','admin',...]
+
+  if (pathname === '/api/health' && m === 'GET') {
+    return sendJSON(res, 200, { ok: true, app: 'meeting-notes', name: CFG.name, version: APP_VERSION, e2e: true, initialized: users.countUsers(DATA_DIR) > 0 });
+  }
+  if (pathname === '/api/status' && m === 'GET') {
+    const s = getSession(parseCookies(req).mn_session);
+    return sendJSON(res, 200, {
+      e2e: true, multiuser: true, registration: REGISTRATION,
+      initialized: users.countUsers(DATA_DIR) > 0,
+      authenticated: !!s, csrf: s ? s.csrf : null,
+      user: s ? { username: s.username, admin: !!s.admin } : null,
+      instance: { name: CFG.name, url: CFG.url, version: APP_VERSION, e2e: true },
+    });
+  }
+
+  // prelogin: hand back the KDF params so the client can derive authHash. Returns
+  // a stable fake salt for unknown users so existence can't be probed.
+  if (pathname === '/api/e2e/prelogin' && m === 'POST') {
+    const body = await readBody(req);
+    const target = e2eTarget(body.username);
+    const kdf = (target && zkvault.kdf(target.dir)) || fakeKdf(body.username);
+    return sendJSON(res, 200, { kdf: { iters: kdf.iters, salt: kdf.salt } });
+  }
+
+  // register: create the account + store the client-produced vault descriptor.
+  if (pathname === '/api/e2e/register' && m === 'POST') {
+    const body = await readBody(req);
+    const first = users.countUsers(DATA_DIR) === 0;
+    const invite = String(body.invite || '').trim();
+    if (!first) {
+      if (REGISTRATION === 'closed') return sendJSON(res, 403, { error: 'registration is closed — ask an admin for an invite link' });
+      if (REGISTRATION === 'invite' && !users.inviteValid(DATA_DIR, invite)) return sendJSON(res, 403, { error: 'a valid invite is required to register' });
+    }
+    if (!users.validUsername(body.username)) return sendJSON(res, 400, { error: 'username must be 2–32 characters: letters, digits, dot, dash or underscore' });
+    if (!body.vault || !body.vault.kdf || !body.vault.slots || !body.authHash) return sendJSON(res, 400, { error: 'missing vault descriptor or authHash' });
+    let user;
+    try { user = users.createUser(DATA_DIR, body.username); }
+    catch (e) { return sendJSON(res, e.status || 400, { error: e.message }); }
+    const dir = users.userDir(DATA_DIR, user);
+    zkvault.create(dir, body.vault, String(body.authHash));
+    if (!first && REGISTRATION === 'invite') users.markInviteUsed(DATA_DIR, invite, user.username);
+    const token = newSession(null, SESSION_TTL, { dir, userId: user.id, username: user.username, admin: user.admin });
+    return sendJSON(res, 200, { ok: true, admin: user.admin, csrf: sessions.get(token).csrf }, { 'Set-Cookie': sessionCookie(token, req) });
+  }
+
+  // login: verify authHash, hand back the vault descriptor to unlock locally.
+  if (pathname === '/api/e2e/login' && m === 'POST') {
+    const body = await readBody(req);
+    if (loginBlocked(req, body.username)) return sendJSON(res, 429, { error: 'too many attempts, try again shortly' });
+    const target = e2eTarget(body.username);
+    const ok = target && zkvault.verify(target.dir, String(body.authHash || ''));
+    if (!ok) { loginFail(req, body.username); return sendJSON(res, 401, { error: 'incorrect username or passphrase' }); }
+    loginOk(req, body.username);
+    const token = newSession(null, SESSION_TTL, { dir: target.dir, userId: target.user.id, username: target.user.username, admin: target.user.admin });
+    return sendJSON(res, 200, { ok: true, vault: zkvault.getVault(target.dir), csrf: sessions.get(token).csrf }, { 'Set-Cookie': sessionCookie(token, req) });
+  }
+
+  // ---- everything below requires an unlocked session ----
+  const cookies = parseCookies(req);
+  const session = getSession(cookies.mn_session);
+  if (!session) return sendJSON(res, 401, { error: 'unauthorized' });
+  if ((m === 'POST' || m === 'PUT' || m === 'DELETE') && req.headers['x-csrf-token'] !== session.csrf) {
+    return sendJSON(res, 403, { error: 'bad or missing CSRF token' });
+  }
+
+  if (pathname === '/api/logout' && m === 'POST') {
+    sessions.delete(cookies.mn_session);
+    return sendJSON(res, 200, { ok: true }, { 'Set-Cookie': 'mn_session=; HttpOnly; Path=/; Max-Age=0; SameSite=Strict' });
+  }
+
+  if (pathname === '/api/e2e/vault' && m === 'GET') {
+    return sendJSON(res, 200, { vault: zkvault.getVault(session.dir) });
+  }
+
+  // passphrase change: the client re-wrapped the same DEK under a new passphrase.
+  if (pathname === '/api/e2e/passphrase' && m === 'POST') {
+    const body = await readBody(req);
+    if (!body.vault || !body.vault.kdf || !body.authHash) return sendJSON(res, 400, { error: 'missing new vault descriptor or authHash' });
+    zkvault.setPassphrase(session.dir, body.vault, String(body.authHash));
+    return sendJSON(res, 200, { ok: true });
+  }
+
+  // ---- opaque ciphertext blobs ----
+  if (seg[1] === 'e2e' && seg[2] === 'manifest' && m === 'GET') {
+    return sendJSON(res, 200, { blobs: blobstore.blobStoreFor(E2E_STORAGE, session.dir).manifest() });
+  }
+  if (seg[1] === 'e2e' && seg[2] === 'blob' && seg[3]) {
+    const store = blobstore.blobStoreFor(E2E_STORAGE, session.dir);
+    const id = decodeURIComponent(seg[3]);
+    if (m === 'GET') { const b = store.get(id); return b ? sendJSON(res, 200, b) : sendJSON(res, 404, { error: 'not found' }); }
+    if (m === 'PUT') {
+      const body = await readBody(req);
+      try { return sendJSON(res, 200, store.put(id, { iv: body.iv, ct: body.ct }, body.ifVersion)); }
+      catch (e) { return sendJSON(res, e.status || 400, e.status === 409 ? { error: 'version conflict', current: e.current } : { error: e.message }); }
+    }
+    if (m === 'DELETE') { return sendJSON(res, 200, { ok: store.delete(id) }); }
+  }
+
+  // ---- admin (reuses the multi-user registry) ----
+  if (pathname.startsWith('/api/admin/')) {
+    if (!session.admin) return sendJSON(res, 403, { error: 'admin only' });
+    if (pathname === '/api/admin/users' && m === 'GET') return sendJSON(res, 200, { users: users.listUsers(DATA_DIR), registration: REGISTRATION });
+    if (seg[2] === 'users' && seg[3] && seg[4] === 'disable' && m === 'POST') {
+      const uname = decodeURIComponent(seg[3]);
+      if (uname === session.username) return sendJSON(res, 409, { error: 'you can’t disable your own account' });
+      const disable = (await readBody(req)).disabled !== false;
+      const existing = users.findUser(DATA_DIR, uname);
+      const r = users.setDisabled(DATA_DIR, uname, disable);
+      if (r && disable && existing) revokeUserSessions(existing.id);
+      return sendJSON(res, r ? 200 : 404, r ? { ok: true, user: r } : { error: 'no such user' });
+    }
+    if (seg[2] === 'users' && seg[3] && m === 'DELETE') {
+      const uname = decodeURIComponent(seg[3]);
+      if (uname === session.username) return sendJSON(res, 409, { error: 'you can’t remove your own account while signed in' });
+      const existing = users.findUser(DATA_DIR, uname);
+      try { const ok = users.removeUser(DATA_DIR, uname, { purge: query.purge === '1' }); if (ok && existing) revokeUserSessions(existing.id); return sendJSON(res, ok ? 200 : 404, ok ? { ok: true } : { error: 'no such user' }); }
+      catch (e) { return sendJSON(res, e.status || 500, { error: e.message }); }
+    }
+    if (pathname === '/api/admin/invites' && m === 'GET') return sendJSON(res, 200, { invites: users.listInvites(DATA_DIR) });
+    if (pathname === '/api/admin/invites' && m === 'POST') return sendJSON(res, 200, { ok: true, invite: users.createInvite(DATA_DIR, session.username, parseFloat((await readBody(req)).ttlHours) || 0) });
+    if (seg[2] === 'invites' && seg[3] && m === 'DELETE') { const ok = users.revokeInvite(DATA_DIR, decodeURIComponent(seg[3])); return sendJSON(res, ok ? 200 : 404, ok ? { ok: true } : { error: 'no such invite' }); }
+    return sendJSON(res, 404, { error: 'unknown admin route' });
+  }
+
+  return sendJSON(res, 404, { error: 'not found' });
+}
+
 async function route(s, req, res, pathname, query, session) {
   const m = req.method;
   const seg = pathname.split('/').filter(Boolean); // ['api', ...]
@@ -1100,6 +1268,16 @@ function startServer() {
     process.exit(1);
   }
 
+  // Fail fast on an unknown/unimplemented zero-knowledge storage backend.
+  if (E2E) {
+    try { blobstore.blobStoreFor(E2E_STORAGE, DATA_DIR); }
+    catch (e) {
+      console.error(`\n  Cannot start in zero-knowledge mode: ${e.message}`);
+      console.error('  Set E2E_STORAGE to one of: disk (drive-* backends land in Phase 2b). See docs/zero-knowledge-design.md.\n');
+      process.exit(1);
+    }
+  }
+
   server.listen(PORT, HOST, () => {
     config.writeLock(DATA_DIR, PORT);
     startWatcher();
@@ -1110,7 +1288,7 @@ function startServer() {
     console.log(`\n  Cove ${APP_VERSION} running at  ${shownUrl}`);
     if (CFG.domain) console.log(`  (also reachable at        ${scheme}://${HOST}:${PORT})`);
     console.log(`  Data directory:           ${DATA_DIR}`);
-    console.log(`  Mode:                     ${MULTIUSER ? 'multi-user (per-account vaults)' : 'single local vault'}${MULTIUSER ? ` · registration: ${REGISTRATION}` : ''}`);
+    console.log(`  Mode:                     ${E2E ? `zero-knowledge (E2E) · storage: ${E2E_STORAGE} · registration: ${REGISTRATION}` : (MULTIUSER ? `multi-user (per-account vaults) · registration: ${REGISTRATION}` : 'single local vault')}`);
     console.log(`  Transport:                ${TLS_ENABLED ? 'built-in TLS' : (TRUST_PROXY ? 'HTTP behind a trusted TLS proxy' : 'HTTP (loopback only)')}`);
     if (exposed && !tlsCovered) console.log('  ⚠ exposed on the network WITHOUT TLS (ALLOW_INSECURE) — do not use for real data.');
     if (AUTO_BACKUP_DIR) console.log(`  Auto-backup:              every ${AUTO_BACKUP_HOURS}h → ${AUTO_BACKUP_DIR} (keep ${AUTO_BACKUP_KEEP})`);

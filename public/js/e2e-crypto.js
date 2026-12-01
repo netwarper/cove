@@ -142,6 +142,14 @@
     return { vault, dek, authHash, recoveryKey: toRecoveryString(recoveryBytes) };
   }
 
+  // Compute just the server login credential from a passphrase + the KDF params
+  // a prelogin step handed back — so the client can log in before it has the
+  // vault descriptor. Matches the authHash that unlock() derives.
+  async function deriveAuthHash(passphrase, kdf) {
+    const master = await deriveMasterBits(passphrase, fromB64(kdf.salt), kdf.iters || PBKDF2_ITERS);
+    return (await splitMaster(master)).authHash;
+  }
+
   async function unlock(vault, passphrase) {
     const salt = fromB64(vault.kdf.salt);
     const master = await deriveMasterBits(passphrase, salt, vault.kdf.iters || PBKDF2_ITERS);
@@ -185,7 +193,7 @@
 
   return {
     VERSION, PBKDF2_ITERS,
-    createVault, unlock, unlockWithRecovery, changePassphrase,
+    createVault, unlock, unlockWithRecovery, changePassphrase, deriveAuthHash,
     encryptJSON, decryptJSON, encryptBytes, decryptBytes,
     // low-level helpers exposed for tests / callers
     _toB64: toB64, _fromB64: fromB64, _toRecoveryString: toRecoveryString, _fromRecoveryString: fromRecoveryString,
