@@ -80,9 +80,46 @@ POST    /api/e2e/vault        the vault descriptor (register / passphrase change
 ```
 
 Blob ids: the index, one per workspace, one per note, one per attachment. The
-server never parses them. This composes cleanly with Google Drive: the blobs are
-exactly the files under `DATA_DIR`, so a Drive mount (or `rclone`) stores only
-ciphertext — host **and** Google are both blind.
+server never parses them. The blob store is a **pluggable adapter** behind this
+contract (`get(id)`, `put(id, blob, version)`, `list()`, `delete(id)`), so the
+same client works regardless of where the ciphertext physically lives.
+
+## Storage backend — without mounting Drive
+
+Mounting Drive as a filesystem (rclone / Drive for desktop) is the simplest
+"files in Drive," but it's fiddly on a server and not required. The blob
+contract above has three backends; all store **only ciphertext**:
+
+1. **Server disk.** Blobs live under the server's `DATA_DIR`. Plainest; "in
+   Drive" only if that path happens to be a Drive mount.
+2. **Server → Drive REST API (no mount).** The server is a Drive OAuth client and
+   stores each blob as a file in the user's Drive via `https://www.googleapis.com/
+   drive/v3/files` (HTTPS `fetch`, no FUSE). The server holds Drive *tokens* and
+   can fetch the blobs — but they're ciphertext, so content stays private.
+3. **Browser → the user's own Drive (recommended for zero-knowledge).** The
+   browser encrypts, then reads/writes the ciphertext blobs **directly** to the
+   user's Google Drive, into the hidden per-app **`appDataFolder`** (scope
+   `drive.appdata` — Cove can touch only its own files, never the rest of your
+   Drive). Cove's server then stores **nothing**: it just serves the app (and,
+   in the hybrid below, brokers Drive tokens). Data lives in *your* Drive, on
+   *your* Google quota, encrypted with a key the server never sees.
+
+**OAuth without a Google SDK (keeps `script-src 'self'` and zero runtime deps).**
+Use OAuth 2.0 Authorization Code + PKCE against `accounts.google.com` /
+`oauth2.googleapis.com` with plain redirects and `fetch` — no `gsi/client`
+script. The only CSP change is `connect-src` (and `form-action`) for the Google
+endpoints; no third-party JavaScript runs. You supply a Google Cloud OAuth
+client id (public; no secret needed for a PKCE public client).
+
+**Token-refresh wrinkle → the hybrid.** Pure in-browser SPAs get short-lived
+access tokens and awkward refresh. Cleanest fix: the **server brokers OAuth**
+(confidential client: holds the client secret + refresh token, encrypted at
+rest; hands the browser short-lived access tokens), while the **browser does all
+blob I/O and all crypto** directly against Drive. The server sees Drive tokens
+and blob metadata (opaque ids, sizes, timestamps) but never a key or any
+plaintext — content zero-knowledge holds, and token refresh "just works."
+Backend (3)+hybrid is the recommendation; pure-browser (3) is the purist option
+if you accept periodic re-consent.
 
 ## What changes — feature-impact matrix (the honest part)
 
@@ -111,10 +148,13 @@ the server-side conveniences that depend on reading your content are the price.
 
 - **Phase 1 — crypto core. ✅ Done.** `public/js/e2e-crypto.js` +
   `test/e2e-crypto.test.js` (19 checks). Not yet wired into the app.
-- **Phase 2 — server blob-store + zero-knowledge auth.** New `/api/e2e/*`
-  endpoints and vault format behind an `E2E=1` server mode; a client storage
-  adapter; registration/login/passphrase-change over the new protocol. The
-  existing server-side mode stays untouched and default.
+- **Phase 2 — zero-knowledge auth + a pluggable blob store.** The vault format
+  and ZK auth (register/login/passphrase-change send only `authHash`), plus the
+  blob-store adapter contract. Ships with the server-disk adapter first (behind
+  an `E2E=1` mode; the existing server-side mode stays default and untouched),
+  then the Google Drive backend (server-brokered OAuth tokens + browser-side
+  blob I/O into `appDataFolder`) so data lives in the user's own Drive with no
+  mount and no server-stored content.
 - **Phase 3 — move readers into the browser.** Search, tasks/reminders, the
   offline viewer, and export, re-implemented client-side against decrypted data.
 - **Phase 4 — migration + cleanup.** A tool that unlocks a server-side vault
