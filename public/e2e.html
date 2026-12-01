@@ -1,0 +1,117 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Cove — private</title>
+<link rel="icon" href="/icon.svg">
+<style>
+  :root { --bg:#f4f6fb; --panel:#fff; --panel2:#fbfcfe; --ink:#1f2430; --muted:#6b7488; --border:#e2e6ef; --accent:#3b6ef5; --danger:#e5484d; }
+  @media (prefers-color-scheme: dark){ :root{ --bg:#14161c; --panel:#1c1f27; --panel2:#21252f; --ink:#e7eaf0; --muted:#9aa3b2; --border:#2a2f3a; --accent:#5b86f7; } }
+  * { box-sizing:border-box; }
+  body { margin:0; font:15px/1.5 -apple-system,Segoe UI,Roboto,sans-serif; background:var(--bg); color:var(--ink); }
+  .hidden { display:none !important; }
+  button { font:inherit; cursor:pointer; }
+  /* auth */
+  .gate { min-height:100vh; display:flex; align-items:center; justify-content:center; padding:16px; }
+  .card { background:var(--panel); border:1px solid var(--border); border-radius:12px; padding:24px; width:100%; max-width:360px; box-shadow:0 1px 3px rgba(20,30,60,.08); }
+  .card h1 { margin:0 0 4px; font-size:20px; display:flex; align-items:center; gap:8px; }
+  .card .sub { color:var(--muted); margin:0 0 16px; font-size:13px; }
+  .card label { display:block; font-size:12px; color:var(--muted); margin:10px 0 4px; }
+  .card input { width:100%; padding:9px 10px; border:1px solid var(--border); border-radius:8px; background:var(--panel2); color:var(--ink); }
+  .card .primary { width:100%; margin-top:14px; padding:10px; border:0; border-radius:8px; background:var(--accent); color:#fff; font-weight:600; }
+  .linkbtn { background:none; border:0; color:var(--accent); padding:8px 0 0; font-size:13px; }
+  .err { color:var(--danger); font-size:13px; min-height:18px; margin-top:8px; }
+  .zk-note { color:var(--muted); font-size:12px; margin-top:14px; border-top:1px solid var(--border); padding-top:10px; }
+  /* app */
+  header { display:flex; align-items:center; gap:12px; padding:10px 14px; border-bottom:1px solid var(--border); background:var(--panel); }
+  header .brand { font-weight:700; display:flex; align-items:center; gap:6px; }
+  header .spacer { flex:1; }
+  header .who { color:var(--muted); font-size:13px; }
+  header button { background:var(--panel2); border:1px solid var(--border); color:var(--ink); border-radius:8px; padding:6px 10px; font-size:13px; }
+  .layout { display:grid; grid-template-columns:200px 240px 1fr; height:calc(100vh - 53px); }
+  .col { border-right:1px solid var(--border); overflow:auto; padding:10px; }
+  .col h2 { font-size:11px; text-transform:uppercase; letter-spacing:.04em; color:var(--muted); margin:4px 6px 8px; display:flex; justify-content:space-between; align-items:center; }
+  .col h2 button { background:none; border:0; color:var(--accent); font-size:18px; line-height:1; }
+  .ws, .note { display:block; width:100%; text-align:left; border:0; background:none; color:var(--ink); padding:8px 10px; border-radius:8px; }
+  .ws.active, .note.active { background:var(--panel2); }
+  .ws:hover, .note:hover { background:var(--panel2); }
+  .note .nt { display:block; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  .empty { color:var(--muted); font-size:13px; padding:8px 10px; }
+  .edit { padding:16px 20px; display:flex; flex-direction:column; height:100%; }
+  .edit input.title { font-size:20px; font-weight:600; border:0; background:none; color:var(--ink); padding:4px 0; outline:none; }
+  .edit textarea { flex:1; margin-top:10px; border:1px solid var(--border); border-radius:10px; padding:12px; background:var(--panel2); color:var(--ink); resize:none; font:inherit; }
+  .edit .bar { display:flex; align-items:center; gap:10px; margin-top:8px; }
+  .edit .bar .save { color:var(--muted); font-size:12px; flex:1; }
+  .edit .bar button { background:none; border:1px solid var(--border); color:var(--danger); border-radius:8px; padding:6px 10px; font-size:13px; }
+  .nodoc { display:flex; align-items:center; justify-content:center; height:100%; color:var(--muted); }
+  .modal-bg { position:fixed; inset:0; background:rgba(0,0,0,.4); display:flex; align-items:center; justify-content:center; padding:16px; }
+  .modal { background:var(--panel); border:1px solid var(--border); border-radius:12px; padding:20px; max-width:420px; }
+  .modal code { display:block; background:var(--panel2); padding:10px; border-radius:8px; word-break:break-all; margin:10px 0; font-size:14px; }
+  @media (max-width:760px){ .layout{ grid-template-columns:1fr; } .col{ display:none; } }
+</style>
+</head>
+<body>
+  <!-- auth -->
+  <div id="authGate" class="gate hidden">
+    <div class="card">
+      <h1><img src="/icon.svg" width="22" height="22" alt=""> Cove</h1>
+      <p class="sub" id="authTitle">Sign in</p>
+      <form id="authForm">
+        <label for="username">Username</label>
+        <input id="username" autocomplete="username" autocapitalize="none" spellcheck="false" required>
+        <label for="passphrase">Passphrase</label>
+        <input id="passphrase" type="password" autocomplete="current-password" required>
+        <input id="confirmPass" type="password" placeholder="Confirm passphrase" autocomplete="new-password" class="hidden" style="margin-top:8px">
+        <input id="inviteCode" placeholder="Invite code" autocapitalize="none" spellcheck="false" class="hidden" style="margin-top:8px">
+        <div class="err" id="authErr"></div>
+        <button type="submit" class="primary" id="authSubmit">Sign in</button>
+      </form>
+      <button class="linkbtn hidden" id="toggleMode">Create an account</button>
+      <p class="zk-note">End-to-end encrypted. Your passphrase and keys never leave this device — the server only ever stores ciphertext it can't read. Keep your recovery key safe; a lost passphrase can't be reset by anyone.</p>
+    </div>
+  </div>
+
+  <!-- app -->
+  <div id="app" class="hidden">
+    <header>
+      <span class="brand"><img src="/icon.svg" width="20" height="20" alt=""> Cove</span>
+      <span class="who">· <span id="whoami"></span></span>
+      <span class="spacer"></span>
+      <button id="changePassBtn">Change passphrase</button>
+      <button id="logoutBtn">Log out</button>
+    </header>
+    <div class="layout">
+      <div class="col">
+        <h2>Workspaces <button id="newWsBtn" title="New workspace">+</button></h2>
+        <div id="wsList"></div>
+      </div>
+      <div class="col">
+        <h2>Notes <button id="newNoteBtn" title="New note">+</button></h2>
+        <div id="noteList"></div>
+      </div>
+      <div class="col" style="border-right:0; padding:0;">
+        <div id="noDoc" class="nodoc">Select or create a note.</div>
+        <div id="editor" class="edit hidden">
+          <input id="noteTitle" class="title" placeholder="Title">
+          <textarea id="noteBody" placeholder="Write your note… (encrypted on this device before it's stored)"></textarea>
+          <div class="bar"><span class="save" id="saveState"></span><button id="deleteNoteBtn">Delete</button></div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- recovery key (shown once at registration) -->
+  <div id="recoveryModal" class="modal-bg hidden">
+    <div class="modal">
+      <h3 style="margin-top:0">🔑 Save your recovery key</h3>
+      <p class="sub" style="color:var(--muted)">This is shown once. It's the only way back in if you forget your passphrase — store it somewhere safe.</p>
+      <code id="recoveryKey"></code>
+      <button class="primary" id="recoveryConfirm" style="width:100%;border:0;border-radius:8px;background:var(--accent);color:#fff;padding:10px;font-weight:600">I've saved it</button>
+    </div>
+  </div>
+
+  <script src="/js/e2e-crypto.js"></script>
+  <script src="/js/e2e-app.js"></script>
+</body>
+</html>

@@ -433,6 +433,8 @@ const requestHandler = async (req, res) => {
   const query = Object.fromEntries(reqUrl.searchParams);
 
   try {
+    // In zero-knowledge mode the app shell is the self-contained E2E client.
+    if (E2E && (pathname === '/' || pathname === '/index.html')) return serveStatic(req, res, '/e2e.html');
     if (!pathname.startsWith('/api/')) return serveStatic(req, res, pathname);
 
     // Zero-knowledge mode handles its own API surface and never falls through to

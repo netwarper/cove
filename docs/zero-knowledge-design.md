@@ -173,8 +173,30 @@ the server-side conveniences that depend on reading your content are the price.
   The **`drive-browser`** and **`drive-hybrid`** backends do their blob I/O in
   the browser (the same `lib/drive.js` logic ports to the client), so they land
   with the client wiring in Phase 3; `lib/drive.js` is the shared core.
-- **Phase 3 — move readers into the browser.** Search, tasks/reminders, the
-  offline viewer, and export, re-implemented client-side against decrypted data.
+- **Phase 3 — zero-knowledge client (thin). ✅ Done.** A self-contained browser
+  app the server serves only in E2E mode (`public/e2e.html` + `public/js/
+  e2e-app.js`); the default `index.html`/`app.js` are untouched. It unlocks with
+  `e2e-crypto`, then creates/reads/edits/deletes notes in workspaces, all
+  encrypted client-side and synced as opaque blobs (an encrypted `index` blob +
+  one blob per note, with optimistic concurrency on the index). Verified in a
+  real headless browser: register → note → **reload re-prompts for the
+  passphrase** (the DEK is memory-only — correct for zero-knowledge) → login →
+  decrypts; wrong passphrase rejected; and the note body/title appear **only as
+  ciphertext** on the server's disk.
+  - *Deliberately not in the thin client yet:* full-text search, tasks/
+    reminders, attachments, the offline viewer and export (they move to the
+    browser in a follow-up slice), and a **forgot-passphrase recovery UI** — the
+    recovery *slot* exists in every vault, but recovery needs the server to hand
+    back the vault descriptor without a login; that requires a small protocol
+    addition (a recovery-key verifier gating `GET` of the descriptor) so the
+    descriptor isn't exposed unauthenticated. The recovery key is shown and must
+    be saved at registration.
+  - *`drive-browser` / `drive-hybrid`:* their browser-side blob I/O (and the
+    server token-broker for hybrid) build on this client + `lib/drive.js`; still
+    pending. `drive-server` already works with this client unchanged.
+- **Phase 3b — move the rest of the readers into the browser.** Search, tasks/
+  reminders, the offline viewer, and export, re-implemented client-side against
+  decrypted data; plus forgot-passphrase recovery and the browser Drive backends.
 - **Phase 4 — migration + cleanup.** A tool that unlocks a server-side vault
   with the passphrase and re-encrypts it into an E2E vault; retire or clearly
   disable the features that can't survive; SRI/pinning for the delivered JS.

@@ -1,0 +1,218 @@
+'use strict';
+/*
+ * Cove — zero-knowledge client (thin). Runs only when the server is in E2E mode.
+ * All crypto happens here via CoveE2E (public/js/e2e-crypto.js); the server sees
+ * only opaque ciphertext blobs. Data model, all client-side and DEK-encrypted:
+ *   blob "index"      → { v, workspaces:[{id,name}], notes:[{id,wsId,title,updatedAt}] }
+ *   blob "note-<id>"  → { id, wsId, title, body, updatedAt }
+ *
+ * Deliberately minimal (notes + workspaces). Search / tasks / reminders / export
+ * are a later client slice (see docs/zero-knowledge-design.md).
+ */
+(function () {
+  var E2E = window.CoveE2E;
+  var $ = function (id) { return document.getElementById(id); };
+  var esc = function (s) { return String(s == null ? '' : s).replace(/[&<>"]/g, function (c) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]; }); };
+
+  var state = { csrf: null, dek: null, username: null, index: null, indexVersion: 0, wsId: null, noteId: null, note: null, multiuser: true, registration: 'closed', initialized: false, registerMode: false };
+  var saveTimer = null;
+
+  // ---- HTTP ----
+  function req(method, path, body) {
+    var headers = { 'Content-Type': 'application/json' };
+    if (state.csrf && method !== 'GET') headers['x-csrf-token'] = state.csrf;
+    return fetch(path, { method: method, headers: headers, body: body != null ? JSON.stringify(body) : undefined })
+      .then(function (r) { return r.text().then(function (t) { var j = null; try { j = t ? JSON.parse(t) : null; } catch (_e) {} return { status: r.status, json: j }; }); });
+  }
+  function must(r) { if (r.status < 200 || r.status >= 300) throw new Error((r.json && r.json.error) || ('HTTP ' + r.status)); return r.json; }
+
+  // ---- blobs ----
+  function getBlob(id) { return req('GET', '/api/e2e/blob/' + encodeURIComponent(id)).then(function (r) { return r.status === 404 ? null : must(r); }); }
+  function putBlob(id, blob, ifVersion) { var b = { iv: blob.iv, ct: blob.ct }; if (ifVersion != null) b.ifVersion = ifVersion; return req('PUT', '/api/e2e/blob/' + encodeURIComponent(id), b).then(function (r) { return r; }); }
+  function delBlob(id) { return req('DELETE', '/api/e2e/blob/' + encodeURIComponent(id)); }
+
+  // Encrypt + write the index with optimistic concurrency; on a conflict reload
+  // the latest and re-apply the mutation once.
+  async function mutateIndex(fn) {
+    fn(state.index);
+    var enc = await E2E.encryptJSON(state.dek, state.index);
+    var r = await putBlob('index', enc, state.indexVersion);
+    if (r.status === 409) {
+      var fresh = await getBlob('index');
+      state.index = await E2E.decryptJSON(state.dek, fresh);
+      state.indexVersion = fresh.version;
+      fn(state.index);
+      enc = await E2E.encryptJSON(state.dek, state.index);
+      r = await putBlob('index', enc, state.indexVersion);
+    }
+    state.indexVersion = must(r).version;
+  }
+
+  async function loadIndex() {
+    var b = await getBlob('index');
+    if (!b) {
+      state.index = { v: 1, workspaces: [{ id: 'general', name: 'General' }], notes: [] };
+      state.indexVersion = 0;
+      var enc = await E2E.encryptJSON(state.dek, state.index);
+      state.indexVersion = must(await putBlob('index', enc)).version;
+    } else {
+      state.index = await E2E.decryptJSON(state.dek, b);
+      state.indexVersion = b.version;
+    }
+    if (!state.wsId && state.index.workspaces[0]) state.wsId = state.index.workspaces[0].id;
+  }
+
+  // ---- auth ----
+  async function boot() {
+    var st = (await req('GET', '/api/status')).json || {};
+    state.multiuser = true; state.registration = st.registration || 'closed'; state.initialized = !!st.initialized;
+    showAuth();
+  }
+  function showAuth() {
+    $('authGate').classList.remove('hidden'); $('app').classList.add('hidden');
+    var firstRun = !state.initialized;
+    var reg = firstRun || state.registerMode;
+    $('authTitle').textContent = firstRun ? 'Create the first account (admin)' : (reg ? 'Create an account' : 'Sign in');
+    $('confirmPass').classList.toggle('hidden', !reg);
+    var needInvite = reg && !firstRun && state.registration === 'invite';
+    $('inviteCode').classList.toggle('hidden', !needInvite);
+    $('authSubmit').textContent = reg ? 'Create account' : 'Sign in';
+    var canToggle = !firstRun && (state.registration === 'open' || state.registration === 'invite');
+    $('toggleMode').classList.toggle('hidden', !canToggle);
+    $('toggleMode').textContent = state.registerMode ? 'Have an account? Sign in' : 'Create an account';
+    $('authErr').textContent = '';
+  }
+  async function doAuth() {
+    $('authErr').textContent = '';
+    var username = $('username').value.trim();
+    var pass = $('passphrase').value;
+    var firstRun = !state.initialized;
+    var reg = firstRun || state.registerMode;
+    try {
+      if (!username) throw new Error('Enter a username.');
+      if (reg) {
+        if (pass.length < 8) throw new Error('Passphrase must be at least 8 characters.');
+        if (pass !== $('confirmPass').value) throw new Error('Passphrases do not match.');
+        var made = await E2E.createVault(pass);
+        var rr = must(await req('POST', '/api/e2e/register', { username: username, vault: made.vault, authHash: made.authHash, invite: $('inviteCode').value.trim() }));
+        state.csrf = rr.csrf; state.dek = made.dek; state.username = username;
+        showRecovery(made.recoveryKey);
+      } else {
+        var pre = must(await req('POST', '/api/e2e/prelogin', { username: username }));
+        var authHash = await E2E.deriveAuthHash(pass, pre.kdf);
+        var lr = must(await req('POST', '/api/e2e/login', { username: username, authHash: authHash }));
+        state.csrf = lr.csrf; state.username = username;
+        state.dek = (await E2E.unlock(lr.vault, pass)).dek;
+      }
+      await enterApp();
+    } catch (e) { $('authErr').textContent = e.message; }
+  }
+  function showRecovery(key) {
+    $('recoveryKey').textContent = key;
+    $('recoveryModal').classList.remove('hidden');
+  }
+
+  async function enterApp() {
+    $('authGate').classList.add('hidden'); $('app').classList.remove('hidden');
+    $('whoami').textContent = state.username;
+    await loadIndex();
+    renderWorkspaces(); renderNotes(); clearEditor();
+  }
+  async function logout() { try { await req('POST', '/api/logout'); } catch (_e) {} location.reload(); }
+
+  // ---- rendering ----
+  function renderWorkspaces() {
+    var el = $('wsList'); el.innerHTML = '';
+    state.index.workspaces.forEach(function (w) {
+      var b = document.createElement('button'); b.className = 'ws' + (w.id === state.wsId ? ' active' : ''); b.textContent = w.name;
+      b.onclick = function () { state.wsId = w.id; state.noteId = null; renderWorkspaces(); renderNotes(); clearEditor(); };
+      el.appendChild(b);
+    });
+  }
+  function renderNotes() {
+    var el = $('noteList'); el.innerHTML = '';
+    var notes = state.index.notes.filter(function (n) { return n.wsId === state.wsId; }).sort(function (a, b) { return (b.updatedAt || 0) - (a.updatedAt || 0); });
+    if (!notes.length) { el.innerHTML = '<div class="empty">No notes yet.</div>'; return; }
+    notes.forEach(function (n) {
+      var b = document.createElement('button'); b.className = 'note' + (n.id === state.noteId ? ' active' : '');
+      b.innerHTML = '<span class="nt">' + esc(n.title || 'Untitled') + '</span>';
+      b.onclick = function () { openNote(n.id); };
+      el.appendChild(b);
+    });
+  }
+  function clearEditor() { state.noteId = null; state.note = null; $('noteTitle').value = ''; $('noteBody').value = ''; $('editor').classList.add('hidden'); $('noDoc').classList.remove('hidden'); }
+
+  async function openNote(id) {
+    var b = await getBlob('note-' + id);
+    if (!b) { renderNotes(); return; }
+    state.note = await E2E.decryptJSON(state.dek, b);
+    state.noteId = id;
+    $('noDoc').classList.add('hidden'); $('editor').classList.remove('hidden');
+    $('noteTitle').value = state.note.title || ''; $('noteBody').value = state.note.body || '';
+    renderNotes();
+  }
+  async function createNote() {
+    var id = (crypto.getRandomValues(new Uint8Array(8))); id = Array.prototype.map.call(id, function (x) { return ('0' + x.toString(16)).slice(-2); }).join('');
+    var note = { id: id, wsId: state.wsId, title: 'Untitled', body: '', updatedAt: Date.now() };
+    var enc = await E2E.encryptJSON(state.dek, note);
+    must(await putBlob('note-' + id, enc));
+    await mutateIndex(function (ix) { ix.notes.push({ id: id, wsId: note.wsId, title: note.title, updatedAt: note.updatedAt }); });
+    state.note = note; state.noteId = id;
+    $('noDoc').classList.add('hidden'); $('editor').classList.remove('hidden');
+    $('noteTitle').value = note.title; $('noteBody').value = ''; $('noteTitle').focus(); $('noteTitle').select();
+    renderNotes();
+  }
+  function scheduleSave() { clearTimeout(saveTimer); saveTimer = setTimeout(saveNote, 600); $('saveState').textContent = 'saving…'; }
+  async function saveNote() {
+    if (!state.note) return;
+    state.note.title = $('noteTitle').value; state.note.body = $('noteBody').value; state.note.updatedAt = Date.now();
+    var enc = await E2E.encryptJSON(state.dek, state.note);
+    try {
+      must(await putBlob('note-' + state.note.id, enc)); // last-writer-wins for note bodies
+      await mutateIndex(function (ix) { var e = ix.notes.find(function (n) { return n.id === state.note.id; }); if (e) { e.title = state.note.title; e.updatedAt = state.note.updatedAt; } });
+      $('saveState').textContent = 'saved ✓'; renderNotes();
+    } catch (e) { $('saveState').textContent = 'save failed: ' + e.message; }
+  }
+  async function deleteNote() {
+    if (!state.noteId) return;
+    if (!confirm('Delete this note? This cannot be undone.')) return;
+    var id = state.noteId;
+    await delBlob('note-' + id);
+    await mutateIndex(function (ix) { ix.notes = ix.notes.filter(function (n) { return n.id !== id; }); });
+    clearEditor(); renderNotes();
+  }
+  async function addWorkspace() {
+    var name = prompt('New workspace name:'); if (!name) return;
+    var id = name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') + '-' + Date.now().toString(36);
+    await mutateIndex(function (ix) { ix.workspaces.push({ id: id, name: name }); });
+    state.wsId = id; renderWorkspaces(); renderNotes(); clearEditor();
+  }
+  async function changePassphrase() {
+    var cur = prompt('Current passphrase:'); if (cur == null) return;
+    var np = prompt('New passphrase (min 8 chars):'); if (!np) return;
+    if (np.length < 8) { alert('Too short.'); return; }
+    try {
+      var pre = must(await req('POST', '/api/e2e/prelogin', { username: state.username }));
+      // fetch current descriptor via a re-login-less path: we already hold a session; get it from /api/e2e/vault
+      var v = must(await req('GET', '/api/e2e/vault')).vault;
+      var changed = await E2E.changePassphrase(v, cur, np);
+      must(await req('POST', '/api/e2e/passphrase', { vault: changed.vault, authHash: changed.authHash }));
+      alert('Passphrase changed.');
+    } catch (e) { alert('Could not change passphrase: ' + e.message); }
+  }
+
+  // ---- wire up ----
+  window.addEventListener('DOMContentLoaded', function () {
+    $('authForm').addEventListener('submit', function (e) { e.preventDefault(); doAuth(); });
+    $('toggleMode').addEventListener('click', function () { state.registerMode = !state.registerMode; showAuth(); });
+    $('recoveryConfirm').addEventListener('click', function () { $('recoveryModal').classList.add('hidden'); enterApp(); });
+    $('logoutBtn').addEventListener('click', logout);
+    $('newNoteBtn').addEventListener('click', createNote);
+    $('newWsBtn').addEventListener('click', addWorkspace);
+    $('deleteNoteBtn').addEventListener('click', deleteNote);
+    $('changePassBtn').addEventListener('click', changePassphrase);
+    $('noteTitle').addEventListener('input', scheduleSave);
+    $('noteBody').addEventListener('input', scheduleSave);
+    boot();
+  });
+})();
