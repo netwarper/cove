@@ -380,6 +380,24 @@
     finally { btn.textContent = prev; btn.disabled = false; }
   }
 
+  // Download a standalone, encrypted HTML copy that decrypts in any browser with
+  // the passphrase — no server. Embeds the ciphertext blobs + the real crypto.
+  async function downloadOffline() {
+    var btn = $('offlineBtn'); var prev = btn.textContent; btn.textContent = 'Building…'; btn.disabled = true;
+    try {
+      var vault = must(await req('GET', '/api/e2e/vault')).vault;
+      var blobs = {};
+      var ix = await getBlob('index'); if (ix) blobs.index = { iv: ix.iv, ct: ix.ct };
+      for (var i = 0; i < state.index.notes.length; i++) { var n = state.index.notes[i]; var nb = await getBlob('note-' + n.id); if (nb) blobs['note-' + n.id] = { iv: nb.iv, ct: nb.ct }; }
+      var tb = await getBlob('tasks'); if (tb) blobs.tasks = { iv: tb.iv, ct: tb.ct };
+      var cryptoSrc = await (await fetch('/js/e2e-crypto.js')).text();
+      var html = window.CoveE2EViewer.buildViewer({ cryptoSrc: cryptoSrc, data: { vault: vault, blobs: blobs }, username: state.username, generatedAt: new Date().toISOString() });
+      var a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([html], { type: 'text/html' })); a.download = 'cove-offline-' + T.todayStr() + '.html';
+      document.body.appendChild(a); a.click(); a.remove(); setTimeout(function () { URL.revokeObjectURL(a.href); }, 1500);
+    } catch (e) { alert('Offline copy failed: ' + e.message); }
+    finally { btn.textContent = prev; btn.disabled = false; }
+  }
+
   async function changePassphrase() {
     var cur = prompt('Current passphrase:'); if (cur == null) return;
     var np = prompt('New passphrase (min 8 chars):'); if (!np) return;
@@ -412,6 +430,7 @@
       if (state.search.trim().length >= 2) { await ensureBodies(); renderNotes(); } // then include bodies
     });
     $('exportBtn').addEventListener('click', exportMd);
+    $('offlineBtn').addEventListener('click', downloadOffline);
     $('attachBtn').addEventListener('click', function () { $('attFile').click(); });
     $('attFile').addEventListener('change', function (e) { var f = e.target.files && e.target.files[0]; if (f) handleAttach(f); e.target.value = ''; });
     $('tasksBtn').addEventListener('click', function () { if (state.viewTasks) closeTasks(); else openTasks(); });

@@ -227,8 +227,17 @@ the server-side conveniences that depend on reading your content are the price.
   keeps it active instead of marking it done. `nextDue` lives in the pure
   `e2e-tasks` module and is unit-tested (incl. year/month rollover and Feb-29
   clamps); verified in a real browser.
-- **Phase 3b (part 6) — remaining.** Offline viewer and the browser Drive
-  backends (`drive-browser` / `drive-hybrid`).
+- **Phase 3b (part 6) — offline viewer. ✅ Done.** "Offline copy" downloads a
+  single self-contained HTML file embedding the ciphertext blobs + a copy of the
+  real `e2e-crypto`; it prompts for the passphrase and decrypts notes + tasks
+  entirely in the browser, with no server and no network (open it from
+  `file://`). The generator (`public/js/e2e-viewer.js`) is pure and unit-tested
+  (safe embedding / script-escaping); verified end-to-end by generating a copy,
+  **killing the server**, opening the file and decrypting it. Attachments are
+  omitted to keep the file small.
+- **Phase 3b (part 7) — remaining.** The browser Drive backends
+  (`drive-browser` / `drive-hybrid`) — their blob I/O runs in the browser on
+  `lib/drive.js`; `drive-server` already stores the vault in the user's Drive.
 - **Phase 4 — migration + cleanup.** A tool that unlocks a server-side vault
   with the passphrase and re-encrypts it into an E2E vault; retire or clearly
   disable the features that can't survive; SRI/pinning for the delivered JS.
