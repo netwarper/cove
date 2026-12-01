@@ -207,9 +207,15 @@ the server-side conveniences that depend on reading your content are the price.
   the flow is verified in a real browser (grouping, badge, complete, and
   persistence across reload+login). Recurrence and OS push notifications are not
   in this slice.
-- **Phase 3b (part 3) — the rest.** Full-text (body) search, the offline viewer,
-  export and attachments, re-implemented client-side; task recurrence; and the
-  browser Drive backends (`drive-browser` / `drive-hybrid`).
+- **Phase 3b (part 3) — full-text search + export. ✅ Done.** The client note
+  search now matches note **bodies** as well as titles (bodies are fetched +
+  decrypted into an in-memory cache on demand), and an **Export** button writes
+  the whole decrypted vault (workspaces + notes + tasks) to a single Markdown
+  file in the browser. The Markdown formatter is a pure module
+  (`public/js/e2e-export.js`), unit-tested (`e2e-export`, 12); body search +
+  export verified in a real browser.
+- **Phase 3b (part 4) — remaining.** Offline viewer, attachments, task
+  recurrence, and the browser Drive backends (`drive-browser` / `drive-hybrid`).
 - **Phase 4 — migration + cleanup.** A tool that unlocks a server-side vault
   with the passphrase and re-encrypts it into an E2E vault; retire or clearly
   disable the features that can't survive; SRI/pinning for the delivered JS.

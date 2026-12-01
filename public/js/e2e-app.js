@@ -12,10 +12,11 @@
 (function () {
   var E2E = window.CoveE2E;
   var T = window.CoveE2ETasks;
+  var X = window.CoveE2EExport;
   var $ = function (id) { return document.getElementById(id); };
   var esc = function (s) { return String(s == null ? '' : s).replace(/[&<>"]/g, function (c) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]; }); };
 
-  var state = { csrf: null, dek: null, username: null, index: null, indexVersion: 0, wsId: null, noteId: null, note: null, multiuser: true, registration: 'closed', initialized: false, registerMode: false, tasks: null, tasksVersion: 0, viewTasks: false };
+  var state = { csrf: null, dek: null, username: null, index: null, indexVersion: 0, wsId: null, noteId: null, note: null, multiuser: true, registration: 'closed', initialized: false, registerMode: false, tasks: null, tasksVersion: 0, viewTasks: false, bodyCache: {} };
   var saveTimer = null;
 
   // ---- HTTP ----
@@ -158,7 +159,12 @@
     var q = (state.search || '').trim().toLowerCase();
     var notes = state.index.notes
       .filter(function (n) { return n.wsId === state.wsId; })
-      .filter(function (n) { return !q || String(n.title || '').toLowerCase().indexOf(q) >= 0; })
+      .filter(function (n) {
+        if (!q) return true;
+        if (String(n.title || '').toLowerCase().indexOf(q) >= 0) return true;
+        var body = state.bodyCache[n.id]; // populated by a body search (ensureBodies)
+        return body != null && body.toLowerCase().indexOf(q) >= 0;
+      })
       .sort(function (a, b) { return (b.updatedAt || 0) - (a.updatedAt || 0); });
     if (!notes.length) { el.innerHTML = '<div class="empty">' + (q ? 'No notes match “' + esc(q) + '”.' : 'No notes yet.') + '</div>'; return; }
     notes.forEach(function (n) {
@@ -174,6 +180,7 @@
     var b = await getBlob('note-' + id);
     if (!b) { renderNotes(); return; }
     state.note = await E2E.decryptJSON(state.dek, b);
+    state.bodyCache[id] = state.note.body || '';
     state.noteId = id;
     $('tasksView').classList.add('hidden'); state.viewTasks = false;
     $('noDoc').classList.add('hidden'); $('editor').classList.remove('hidden');
@@ -185,6 +192,7 @@
     var note = { id: id, wsId: state.wsId, title: 'Untitled', body: '', updatedAt: Date.now() };
     var enc = await E2E.encryptJSON(state.dek, note);
     must(await putBlob('note-' + id, enc));
+    state.bodyCache[id] = '';
     await mutateIndex(function (ix) { ix.notes.push({ id: id, wsId: note.wsId, title: note.title, updatedAt: note.updatedAt }); });
     state.note = note; state.noteId = id;
     $('tasksView').classList.add('hidden'); state.viewTasks = false;
@@ -199,6 +207,7 @@
     var enc = await E2E.encryptJSON(state.dek, state.note);
     try {
       must(await putBlob('note-' + state.note.id, enc)); // last-writer-wins for note bodies
+      state.bodyCache[state.note.id] = state.note.body;
       await mutateIndex(function (ix) { var e = ix.notes.find(function (n) { return n.id === state.note.id; }); if (e) { e.title = state.note.title; e.updatedAt = state.note.updatedAt; } });
       $('saveState').textContent = 'saved ✓'; renderNotes();
     } catch (e) { $('saveState').textContent = 'save failed: ' + e.message; }
@@ -208,6 +217,7 @@
     if (!confirm('Delete this note? This cannot be undone.')) return;
     var id = state.noteId;
     await delBlob('note-' + id);
+    delete state.bodyCache[id];
     await mutateIndex(function (ix) { ix.notes = ix.notes.filter(function (n) { return n.id !== id; }); });
     clearEditor(); renderNotes();
   }
@@ -283,6 +293,28 @@
     renderTasks();
   }
 
+  // Fetch + decrypt every note body into the cache (for body search / export).
+  async function ensureBodies() {
+    var missing = state.index.notes.filter(function (n) { return state.bodyCache[n.id] === undefined; });
+    for (var i = 0; i < missing.length; i++) {
+      var n = missing[i];
+      try { var b = await getBlob('note-' + n.id); state.bodyCache[n.id] = b ? ((await E2E.decryptJSON(state.dek, b)).body || '') : ''; }
+      catch (_e) { state.bodyCache[n.id] = ''; }
+    }
+  }
+  // Export the whole vault as one Markdown file — decrypted here, in the browser.
+  async function exportMd() {
+    var btn = $('exportBtn'); var prev = btn.textContent; btn.textContent = 'Exporting…'; btn.disabled = true;
+    try {
+      await ensureBodies();
+      var notes = state.index.notes.map(function (n) { return { wsId: n.wsId, title: n.title, body: state.bodyCache[n.id] || '', updatedAt: n.updatedAt }; });
+      var md = X.toMarkdown({ username: state.username, exportedAt: new Date().toISOString(), workspaces: state.index.workspaces, notes: notes, tasks: (state.tasks && state.tasks.items) || [] });
+      var a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([md], { type: 'text/markdown' })); a.download = 'cove-export-' + T.todayStr() + '.md';
+      document.body.appendChild(a); a.click(); a.remove(); setTimeout(function () { URL.revokeObjectURL(a.href); }, 1000);
+    } catch (e) { alert('Export failed: ' + e.message); }
+    finally { btn.textContent = prev; btn.disabled = false; }
+  }
+
   async function changePassphrase() {
     var cur = prompt('Current passphrase:'); if (cur == null) return;
     var np = prompt('New passphrase (min 8 chars):'); if (!np) return;
@@ -309,7 +341,12 @@
     $('changePassBtn').addEventListener('click', changePassphrase);
     $('noteTitle').addEventListener('input', scheduleSave);
     $('noteBody').addEventListener('input', scheduleSave);
-    $('noteSearch').addEventListener('input', function () { state.search = $('noteSearch').value; renderNotes(); });
+    $('noteSearch').addEventListener('input', async function () {
+      state.search = $('noteSearch').value;
+      renderNotes(); // instant title match first
+      if (state.search.trim().length >= 2) { await ensureBodies(); renderNotes(); } // then include bodies
+    });
+    $('exportBtn').addEventListener('click', exportMd);
     $('tasksBtn').addEventListener('click', function () { if (state.viewTasks) closeTasks(); else openTasks(); });
     $('addTaskBtn').addEventListener('click', addTask);
     $('taskText').addEventListener('keydown', function (e) { if (e.key === 'Enter') { e.preventDefault(); addTask(); } });
