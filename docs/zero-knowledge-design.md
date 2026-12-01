@@ -161,12 +161,18 @@ the server-side conveniences that depend on reading your content are the price.
   `e2e-crypto` as the browser, and asserts **no plaintext (note body, title, or
   authHash) appears anywhere on the server's disk.** The existing server-side
   modes stay default and untouched.
-- **Phase 2b — Google Drive backends.** `E2E_STORAGE=drive-browser |
-  drive-hybrid | drive-server` implementing the same blob-store contract against
-  the Drive REST API (server-brokered OAuth + browser blob I/O, per
-  `docs/google-drive-setup.md`), so data lives in the user's own Drive with no
-  mount and no server-stored content. Needs a Google OAuth client to test live;
-  buildable/mock-testable before then.
+- **Phase 2b — Google Drive backend (`drive-server`). ✅ Done.** `lib/drive.js`
+  (OAuth + Drive REST over `fetch`, endpoint-overridable) and a `DriveBlobStore`
+  implementing the blob contract against the user's own Drive `appDataFolder` —
+  no mount. The server holds the user's Drive refresh token (encrypted at rest),
+  connects via `/api/drive/authorize` → cookie-less `/api/drive/callback`, and
+  reads/writes ciphertext blobs; it still never sees a key or plaintext. Tests:
+  `drive` (12) + `e2e-drive` (18) run the whole flow against a mock Google and
+  assert only ciphertext reaches Drive. Live use just needs the OAuth client
+  from `docs/google-drive-setup.md`.
+  The **`drive-browser`** and **`drive-hybrid`** backends do their blob I/O in
+  the browser (the same `lib/drive.js` logic ports to the client), so they land
+  with the client wiring in Phase 3; `lib/drive.js` is the shared core.
 - **Phase 3 — move readers into the browser.** Search, tasks/reminders, the
   offline viewer, and export, re-implemented client-side against decrypted data.
 - **Phase 4 — migration + cleanup.** A tool that unlocks a server-side vault

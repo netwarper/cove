@@ -33,6 +33,7 @@ const slack = require('./lib/slack');
 const update = require('./lib/update');
 const zkvault = require('./lib/zkvault');
 const blobstore = require('./lib/blobstore');
+const drive = require('./lib/drive');
 const { Store } = store;
 
 // Where data lives. An explicit DATA_DIR env var always wins; otherwise a
@@ -86,6 +87,23 @@ const REGISTRATION = (() => { const r = (process.env.REGISTRATION || 'closed').t
 // stay the default. E2E_STORAGE selects the blob backend (disk now; Drive next).
 const E2E = /^(1|true|on|yes)$/i.test(process.env.E2E || '');
 const E2E_STORAGE = (process.env.E2E_STORAGE || 'disk').toLowerCase();
+// Google Drive OAuth config for E2E_STORAGE=drive-server (see
+// docs/google-drive-setup.md). Blobs are stored as ciphertext files in the
+// user's own Drive appDataFolder; the server never gets a key.
+const DRIVE_CLIENT_ID = process.env.DRIVE_CLIENT_ID || '';
+const DRIVE_CLIENT_SECRET = process.env.DRIVE_CLIENT_SECRET || '';
+const DRIVE_REDIRECT_URI = process.env.DRIVE_REDIRECT_URI || '';
+function driveOpts() {
+  const o = { clientId: DRIVE_CLIENT_ID, clientSecret: DRIVE_CLIENT_SECRET, redirectUri: DRIVE_REDIRECT_URI };
+  // base-URL overrides (self-host / tests); default to Google when unset.
+  if (process.env.DRIVE_AUTH_BASE) o.authBase = process.env.DRIVE_AUTH_BASE;
+  if (process.env.DRIVE_TOKEN_BASE) o.tokenBase = process.env.DRIVE_TOKEN_BASE;
+  if (process.env.DRIVE_API_BASE) o.apiBase = process.env.DRIVE_API_BASE;
+  if (process.env.DRIVE_UPLOAD_BASE) o.uploadBase = process.env.DRIVE_UPLOAD_BASE;
+  return o;
+}
+const driveTokenCache = new Map();   // refreshToken -> { token, exp }
+const pendingDriveOAuth = new Map();  // state -> { dir, exp } (connect flow, survives cookie-less redirect)
 // A loopback bind is reachable only from this machine; anything else (0.0.0.0,
 // ::, a LAN/public IP) exposes Cove on the network.
 function isLoopbackHost(h) {
@@ -821,6 +839,28 @@ function e2eTarget(username) {
   if (!u || u.disabled) return null;
   return { user: u, dir: users.userDir(DATA_DIR, u) };
 }
+// A user's Google Drive refresh token, encrypted at rest with the instance
+// secret (so a copied data dir doesn't hand it over as plaintext — note the
+// secret also lives on disk, so this is defense-in-depth, not a vault). The
+// token still only reaches ciphertext blobs; it can't decrypt any note.
+function saveUserRefreshToken(dir, rt) {
+  const iv = crypto.randomBytes(12);
+  const cph = crypto.createCipheriv('aes-256-gcm', e2eSecret(), iv);
+  const ct = Buffer.concat([cph.update(String(rt), 'utf8'), cph.final()]);
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, 'drive-token.enc'), Buffer.concat([iv, cph.getAuthTag(), ct]).toString('base64'), { mode: 0o600 });
+}
+function readUserRefreshToken(dir) {
+  try {
+    const raw = Buffer.from(fs.readFileSync(path.join(dir, 'drive-token.enc'), 'utf8'), 'base64');
+    const dec = crypto.createDecipheriv('aes-256-gcm', e2eSecret(), raw.subarray(0, 12));
+    dec.setAuthTag(raw.subarray(12, 28));
+    return Buffer.concat([dec.update(raw.subarray(28)), dec.final()]).toString('utf8');
+  } catch (_e) { return null; }
+}
+function blobCtx(session) {
+  return { driveOpts: driveOpts(), getRefreshToken: () => readUserRefreshToken(session.dir), tokenCache: driveTokenCache };
+}
 
 // Handles the entire /api surface in zero-knowledge mode. Never constructs a
 // Store, never holds a key — it stores the client's vault descriptor + verifier
@@ -885,6 +925,22 @@ async function handleE2E(req, res, pathname, query) {
     return sendJSON(res, 200, { ok: true, vault: zkvault.getVault(target.dir), csrf: sessions.get(token).csrf }, { 'Set-Cookie': sessionCookie(token, req) });
   }
 
+  // Google Drive OAuth callback (drive-server). Unauthenticated on purpose: it's
+  // a top-level redirect back from Google, and SameSite=Strict wouldn't send the
+  // session cookie — so the user is identified by the unguessable `state` set at
+  // /api/drive/authorize, not by a cookie.
+  if (pathname === '/api/drive/callback' && m === 'GET') {
+    const st = pendingDriveOAuth.get(String(query.state || ''));
+    pendingDriveOAuth.delete(String(query.state || ''));
+    if (!st || st.exp < Date.now() || !query.code) return send(res, 400, 'Drive authorization is invalid or expired — start the connect again.');
+    let tok;
+    try { tok = await drive.exchangeCode(driveOpts(), String(query.code)); }
+    catch (e) { return send(res, 502, 'Drive token exchange failed: ' + e.message); }
+    if (!tok || !tok.refresh_token) return send(res, 502, 'Google returned no refresh token. Publish the consent screen to production (access_type=offline + prompt=consent) and try again.');
+    saveUserRefreshToken(st.dir, tok.refresh_token);
+    return send(res, 302, '', { Location: '/' });
+  }
+
   // ---- everything below requires an unlocked session ----
   const cookies = parseCookies(req);
   const session = getSession(cookies.mn_session);
@@ -910,20 +966,34 @@ async function handleE2E(req, res, pathname, query) {
     return sendJSON(res, 200, { ok: true });
   }
 
-  // ---- opaque ciphertext blobs ----
-  if (seg[1] === 'e2e' && seg[2] === 'manifest' && m === 'GET') {
-    return sendJSON(res, 200, { blobs: blobstore.blobStoreFor(E2E_STORAGE, session.dir).manifest() });
+  // ---- Google Drive connect (drive-server storage) ----
+  if (pathname === '/api/drive/status' && m === 'GET') {
+    return sendJSON(res, 200, { storage: E2E_STORAGE, connected: E2E_STORAGE === 'drive-server' ? !!readUserRefreshToken(session.dir) : null });
   }
-  if (seg[1] === 'e2e' && seg[2] === 'blob' && seg[3]) {
-    const store = blobstore.blobStoreFor(E2E_STORAGE, session.dir);
-    const id = decodeURIComponent(seg[3]);
-    if (m === 'GET') { const b = store.get(id); return b ? sendJSON(res, 200, b) : sendJSON(res, 404, { error: 'not found' }); }
-    if (m === 'PUT') {
-      const body = await readBody(req);
-      try { return sendJSON(res, 200, store.put(id, { iv: body.iv, ct: body.ct }, body.ifVersion)); }
-      catch (e) { return sendJSON(res, e.status || 400, e.status === 409 ? { error: 'version conflict', current: e.current } : { error: e.message }); }
+  if (pathname === '/api/drive/authorize' && m === 'GET') {
+    if (E2E_STORAGE !== 'drive-server') return sendJSON(res, 400, { error: 'Drive connect is only used with E2E_STORAGE=drive-server' });
+    const state = crypto.randomBytes(18).toString('base64url');
+    pendingDriveOAuth.set(state, { dir: session.dir, exp: Date.now() + 10 * 60 * 1000 });
+    return sendJSON(res, 200, { url: drive.authorizeUrl(Object.assign(driveOpts(), { state })) });
+  }
+
+  // ---- opaque ciphertext blobs (storage backend chosen by E2E_STORAGE) ----
+  if (seg[1] === 'e2e' && (seg[2] === 'manifest' || seg[2] === 'blob')) {
+    let store;
+    try { store = blobstore.blobStoreFor(E2E_STORAGE, session.dir, blobCtx(session)); }
+    catch (e) { return sendJSON(res, 500, { error: e.message }); }
+    try {
+      if (seg[2] === 'manifest' && m === 'GET') return sendJSON(res, 200, { blobs: await store.manifest() });
+      if (seg[2] === 'blob' && seg[3]) {
+        const id = decodeURIComponent(seg[3]);
+        if (m === 'GET') { const b = await store.get(id); return b ? sendJSON(res, 200, b) : sendJSON(res, 404, { error: 'not found' }); }
+        if (m === 'PUT') { const body = await readBody(req); return sendJSON(res, 200, await store.put(id, { iv: body.iv, ct: body.ct }, body.ifVersion)); }
+        if (m === 'DELETE') { return sendJSON(res, 200, { ok: await store.delete(id) }); }
+      }
+    } catch (e) {
+      if (e.status === 409 && e.current !== undefined) return sendJSON(res, 409, { error: 'version conflict', current: e.current });
+      return sendJSON(res, e.status || 400, { error: e.message });
     }
-    if (m === 'DELETE') { return sendJSON(res, 200, { ok: store.delete(id) }); }
   }
 
   // ---- admin (reuses the multi-user registry) ----
@@ -1268,12 +1338,16 @@ function startServer() {
     process.exit(1);
   }
 
-  // Fail fast on an unknown/unimplemented zero-knowledge storage backend.
+  // Validate the zero-knowledge storage backend before accepting traffic.
   if (E2E) {
-    try { blobstore.blobStoreFor(E2E_STORAGE, DATA_DIR); }
-    catch (e) {
-      console.error(`\n  Cannot start in zero-knowledge mode: ${e.message}`);
-      console.error('  Set E2E_STORAGE to one of: disk (drive-* backends land in Phase 2b). See docs/zero-knowledge-design.md.\n');
+    if (!['disk', 'drive-server'].includes(E2E_STORAGE)) {
+      console.error(`\n  Cannot start in zero-knowledge mode: E2E_STORAGE='${E2E_STORAGE}' has no server-side store.`);
+      console.error('  Use E2E_STORAGE=disk or drive-server. (drive-browser / drive-hybrid do blob I/O in the browser — client phase.)\n');
+      process.exit(1);
+    }
+    if (E2E_STORAGE === 'drive-server' && !(DRIVE_CLIENT_ID && DRIVE_CLIENT_SECRET && DRIVE_REDIRECT_URI)) {
+      console.error('\n  E2E_STORAGE=drive-server needs DRIVE_CLIENT_ID, DRIVE_CLIENT_SECRET and DRIVE_REDIRECT_URI.');
+      console.error('  See docs/google-drive-setup.md.\n');
       process.exit(1);
     }
   }

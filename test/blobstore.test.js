@@ -49,7 +49,8 @@ try {
 
   // factory
   t.ok(blobStoreFor('disk', DIR) instanceof DiskBlobStore, 'factory builds a disk store');
-  t.ok((() => { try { blobStoreFor('drive-hybrid', DIR); return false; } catch (_e) { return true; } })(), 'drive backends not yet implemented');
+  t.ok(!!blobStoreFor('drive-server', DIR, { driveOpts: {}, getRefreshToken: () => null, tokenCache: new Map() }), 'factory builds a drive-server store');
+  t.ok((() => { try { blobStoreFor('drive-hybrid', DIR); return false; } catch (_e) { return true; } })(), 'drive-hybrid has no server-side store (client phase)');
   t.ok((() => { try { blobStoreFor('bogus', DIR); return false; } catch (_e) { return true; } })(), 'unknown backend throws');
 } catch (ex) {
   t.ok(false, 'unexpected exception: ' + ex.stack);
