@@ -48,6 +48,22 @@ const t = harness('e2e-crypto');
   try { await E2E.unlockWithRecovery(made.vault, 'AAAAA-BBBBB-CCCCC-DDDDD'); } catch (_e) { recThrew = true; }
   t.ok(recThrew, 'a wrong recovery key is rejected');
 
+  // forgot-passphrase recovery: recovery credential + re-wrap under a new pass
+  t.eq(await E2E.deriveRecoveryAuth(made.recoveryKey), made.recoveryAuthHash, 'deriveRecoveryAuth matches the vault recoveryAuthHash');
+  t.ok((await E2E.deriveRecoveryAuth('ZZZZZ-ZZZZZ-ZZZZZ-ZZZZZ')) !== made.recoveryAuthHash, 'a different recovery key yields a different recovery credential');
+  const RECOVERED_PASS = 'recovered fresh passphrase';
+  const rr = await E2E.recoverAndRewrap(made.vault, made.recoveryKey, RECOVERED_PASS);
+  t.ok(rr.vault && rr.authHash && rr.dek, 'recoverAndRewrap returns a new vault, authHash and the DEK');
+  t.eq((await E2E.decryptJSON(rr.dek, blob)).body, note.body, 'the recovered DEK decrypts existing data');
+  t.eq((await E2E.unlock(rr.vault, RECOVERED_PASS)).authHash, rr.authHash, 'the new passphrase unlocks the re-wrapped vault');
+  let oldPassAfterRecover = false;
+  try { await E2E.unlock(rr.vault, PASS); } catch (_e) { oldPassAfterRecover = true; }
+  t.ok(oldPassAfterRecover, 'the old passphrase no longer unlocks after recovery');
+  t.ok(!!(await E2E.unlockWithRecovery(rr.vault, made.recoveryKey)).dek, 'the recovery key still works after a recovery (slot preserved)');
+  let badRecThrew = false;
+  try { await E2E.recoverAndRewrap(made.vault, 'AAAAA-BBBBB-CCCCC-DDDDD', RECOVERED_PASS); } catch (_e) { badRecThrew = true; }
+  t.ok(badRecThrew, 'recoverAndRewrap rejects a wrong recovery key');
+
   // change passphrase: new one works, old one stops working, DEK (and data) unchanged
   const NEWPASS = 'a different long passphrase';
   const changed = await E2E.changePassphrase(made.vault, PASS, NEWPASS);

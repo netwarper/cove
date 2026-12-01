@@ -37,6 +37,20 @@ try {
   t.eq(zk.verify(DIR, AUTH), false, 'old authHash no longer verifies');
   t.eq(zk.getVault(DIR).kdf.salt, 'bmV3c2FsdA==', 'descriptor updated to the new salt');
 
+  // recovery verifier (forgot-passphrase gate)
+  const RDIR = fs.mkdtempSync(path.join(os.tmpdir(), 'mn-zk-rec-'));
+  const RAUTH = 'recovery-authhash-cccccccccccccccccccc';
+  zk.create(RDIR, descriptor, 'pass-auth', RAUTH);
+  t.ok(zk.verifyRecovery(RDIR, RAUTH), 'correct recovery credential verifies');
+  t.eq(zk.verifyRecovery(RDIR, 'wrong-recovery'), false, 'wrong recovery credential rejected');
+  const NODIR = fs.mkdtempSync(path.join(os.tmpdir(), 'mn-zk-norec-'));
+  zk.create(NODIR, descriptor, 'pass-auth'); // no recovery verifier stored
+  t.eq(zk.verifyRecovery(NODIR, RAUTH), false, 'verifyRecovery is false when no recovery verifier was stored');
+  // changing the passphrase keeps the recovery verifier working
+  zk.setPassphrase(RDIR, descriptor, 'new-pass-auth');
+  t.ok(zk.verifyRecovery(RDIR, RAUTH), 'recovery verifier survives a passphrase change');
+  fs.rmSync(RDIR, { recursive: true, force: true }); fs.rmSync(NODIR, { recursive: true, force: true });
+
   // verifier uses a random salt → two verifiers of the same authHash differ
   const v1 = zk.makeVerifier(AUTH); const v2 = zk.makeVerifier(AUTH);
   t.ok(v1.mac !== v2.mac, 'verifier is salted (same input → different MAC)');

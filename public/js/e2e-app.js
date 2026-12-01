@@ -70,8 +70,11 @@
   }
   function showAuth() {
     $('authGate').classList.remove('hidden'); $('app').classList.add('hidden');
+    $('authForm').classList.remove('hidden'); $('recoverForm').classList.add('hidden');
     var firstRun = !state.initialized;
     var reg = firstRun || state.registerMode;
+    // "Forgot passphrase?" only makes sense when signing in to an existing vault.
+    $('forgotLink').classList.toggle('hidden', reg || firstRun);
     $('authTitle').textContent = firstRun ? 'Create the first account (admin)' : (reg ? 'Create an account' : 'Sign in');
     $('confirmPass').classList.toggle('hidden', !reg);
     var needInvite = reg && !firstRun && state.registration === 'invite';
@@ -94,7 +97,7 @@
         if (pass.length < 8) throw new Error('Passphrase must be at least 8 characters.');
         if (pass !== $('confirmPass').value) throw new Error('Passphrases do not match.');
         var made = await E2E.createVault(pass);
-        var rr = must(await req('POST', '/api/e2e/register', { username: username, vault: made.vault, authHash: made.authHash, invite: $('inviteCode').value.trim() }));
+        var rr = must(await req('POST', '/api/e2e/register', { username: username, vault: made.vault, authHash: made.authHash, recoveryAuthHash: made.recoveryAuthHash, invite: $('inviteCode').value.trim() }));
         state.csrf = rr.csrf; state.dek = made.dek; state.username = username;
         showRecovery(made.recoveryKey);
       } else {
@@ -110,6 +113,25 @@
   function showRecovery(key) {
     $('recoveryKey').textContent = key;
     $('recoveryModal').classList.remove('hidden');
+  }
+  // Forgot-passphrase recovery: prove the recovery key → fetch the descriptor →
+  // re-wrap the DEK under a new passphrase → commit + sign in.
+  async function doRecover() {
+    $('recErr').textContent = '';
+    var username = $('recUsername').value.trim();
+    var key = $('recKey').value.trim();
+    var np = $('recNewPass').value;
+    try {
+      if (!username || !key) throw new Error('Enter your username and recovery key.');
+      if (np.length < 8) throw new Error('New passphrase must be at least 8 characters.');
+      if (np !== $('recConfirm').value) throw new Error('Passphrases do not match.');
+      var recoveryAuthHash = await E2E.deriveRecoveryAuth(key);
+      var begin = must(await req('POST', '/api/e2e/recover/begin', { username: username, recoveryAuthHash: recoveryAuthHash }));
+      var rewrapped = await E2E.recoverAndRewrap(begin.vault, key, np); // throws on a wrong recovery key
+      var commit = must(await req('POST', '/api/e2e/recover/commit', { username: username, recoveryAuthHash: recoveryAuthHash, vault: rewrapped.vault, authHash: rewrapped.authHash }));
+      state.csrf = commit.csrf; state.username = username; state.dek = rewrapped.dek;
+      await enterApp();
+    } catch (e) { $('recErr').textContent = e.message; }
   }
 
   async function enterApp() {
@@ -131,8 +153,12 @@
   }
   function renderNotes() {
     var el = $('noteList'); el.innerHTML = '';
-    var notes = state.index.notes.filter(function (n) { return n.wsId === state.wsId; }).sort(function (a, b) { return (b.updatedAt || 0) - (a.updatedAt || 0); });
-    if (!notes.length) { el.innerHTML = '<div class="empty">No notes yet.</div>'; return; }
+    var q = (state.search || '').trim().toLowerCase();
+    var notes = state.index.notes
+      .filter(function (n) { return n.wsId === state.wsId; })
+      .filter(function (n) { return !q || String(n.title || '').toLowerCase().indexOf(q) >= 0; })
+      .sort(function (a, b) { return (b.updatedAt || 0) - (a.updatedAt || 0); });
+    if (!notes.length) { el.innerHTML = '<div class="empty">' + (q ? 'No notes match “' + esc(q) + '”.' : 'No notes yet.') + '</div>'; return; }
     notes.forEach(function (n) {
       var b = document.createElement('button'); b.className = 'note' + (n.id === state.noteId ? ' active' : '');
       b.innerHTML = '<span class="nt">' + esc(n.title || 'Untitled') + '</span>';
@@ -213,6 +239,10 @@
     $('changePassBtn').addEventListener('click', changePassphrase);
     $('noteTitle').addEventListener('input', scheduleSave);
     $('noteBody').addEventListener('input', scheduleSave);
+    $('noteSearch').addEventListener('input', function () { state.search = $('noteSearch').value; renderNotes(); });
+    $('forgotLink').addEventListener('click', function () { $('authForm').classList.add('hidden'); $('toggleMode').classList.add('hidden'); $('forgotLink').classList.add('hidden'); $('recoverForm').classList.remove('hidden'); });
+    $('backToLogin').addEventListener('click', function () { $('recoverForm').classList.add('hidden'); showAuth(); });
+    $('recoverForm').addEventListener('submit', function (e) { e.preventDefault(); doRecover(); });
     boot();
   });
 })();

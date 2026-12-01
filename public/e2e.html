@@ -68,7 +68,22 @@
         <button type="submit" class="primary" id="authSubmit">Sign in</button>
       </form>
       <button class="linkbtn hidden" id="toggleMode">Create an account</button>
-      <p class="zk-note">End-to-end encrypted. Your passphrase and keys never leave this device — the server only ever stores ciphertext it can't read. Keep your recovery key safe; a lost passphrase can't be reset by anyone.</p>
+      <button class="linkbtn hidden" id="forgotLink">Forgot passphrase? Use your recovery key</button>
+
+      <form id="recoverForm" class="hidden">
+        <label for="recUsername">Username</label>
+        <input id="recUsername" autocomplete="username" autocapitalize="none" spellcheck="false">
+        <label for="recKey">Recovery key</label>
+        <input id="recKey" placeholder="XXXXX-XXXXX-XXXXX-…" autocapitalize="characters" spellcheck="false">
+        <label for="recNewPass">New passphrase</label>
+        <input id="recNewPass" type="password" autocomplete="new-password">
+        <input id="recConfirm" type="password" placeholder="Confirm new passphrase" autocomplete="new-password" style="margin-top:8px">
+        <div class="err" id="recErr"></div>
+        <button type="submit" class="primary">Recover &amp; set new passphrase</button>
+        <button type="button" class="linkbtn" id="backToLogin">Back to sign in</button>
+      </form>
+
+      <p class="zk-note">End-to-end encrypted. Your passphrase and keys never leave this device — the server only ever stores ciphertext it can't read. Your recovery key is the only way back in if you forget your passphrase — keep it safe.</p>
     </div>
   </div>
 
@@ -88,6 +103,7 @@
       </div>
       <div class="col">
         <h2>Notes <button id="newNoteBtn" title="New note">+</button></h2>
+        <input id="noteSearch" placeholder="Search titles…" style="width:100%;padding:7px 9px;margin:0 0 8px;border:1px solid var(--border);border-radius:8px;background:var(--panel2);color:var(--ink)">
         <div id="noteList"></div>
       </div>
       <div class="col" style="border-right:0; padding:0;">

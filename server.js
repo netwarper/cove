@@ -909,7 +909,7 @@ async function handleE2E(req, res, pathname, query) {
     try { user = users.createUser(DATA_DIR, body.username); }
     catch (e) { return sendJSON(res, e.status || 400, { error: e.message }); }
     const dir = users.userDir(DATA_DIR, user);
-    zkvault.create(dir, body.vault, String(body.authHash));
+    zkvault.create(dir, body.vault, String(body.authHash), body.recoveryAuthHash ? String(body.recoveryAuthHash) : null);
     if (!first && REGISTRATION === 'invite') users.markInviteUsed(DATA_DIR, invite, user.username);
     const token = newSession(null, SESSION_TTL, { dir, userId: user.id, username: user.username, admin: user.admin });
     return sendJSON(res, 200, { ok: true, admin: user.admin, csrf: sessions.get(token).csrf }, { 'Set-Cookie': sessionCookie(token, req) });
@@ -923,6 +923,29 @@ async function handleE2E(req, res, pathname, query) {
     const ok = target && zkvault.verify(target.dir, String(body.authHash || ''));
     if (!ok) { loginFail(req, body.username); return sendJSON(res, 401, { error: 'incorrect username or passphrase' }); }
     loginOk(req, body.username);
+    const token = newSession(null, SESSION_TTL, { dir: target.dir, userId: target.user.id, username: target.user.username, admin: target.user.admin });
+    return sendJSON(res, 200, { ok: true, vault: zkvault.getVault(target.dir), csrf: sessions.get(token).csrf }, { 'Set-Cookie': sessionCookie(token, req) });
+  }
+
+  // Forgot-passphrase recovery (two steps, both gated by the recovery-key
+  // credential so the descriptor is never released to an anonymous caller):
+  //  begin  → prove the recovery key, receive the vault descriptor to re-wrap;
+  //  commit → store the re-wrapped descriptor under the new passphrase + sign in.
+  if (pathname === '/api/e2e/recover/begin' && m === 'POST') {
+    const body = await readBody(req);
+    if (loginBlocked(req, body.username)) return sendJSON(res, 429, { error: 'too many attempts, try again shortly' });
+    const target = e2eTarget(body.username);
+    if (!target || !zkvault.verifyRecovery(target.dir, String(body.recoveryAuthHash || ''))) { loginFail(req, body.username); return sendJSON(res, 401, { error: 'invalid recovery key' }); }
+    return sendJSON(res, 200, { vault: zkvault.getVault(target.dir) });
+  }
+  if (pathname === '/api/e2e/recover/commit' && m === 'POST') {
+    const body = await readBody(req);
+    if (loginBlocked(req, body.username)) return sendJSON(res, 429, { error: 'too many attempts, try again shortly' });
+    const target = e2eTarget(body.username);
+    if (!target || !zkvault.verifyRecovery(target.dir, String(body.recoveryAuthHash || ''))) { loginFail(req, body.username); return sendJSON(res, 401, { error: 'invalid recovery key' }); }
+    if (!body.vault || !body.vault.kdf || !body.authHash) return sendJSON(res, 400, { error: 'missing re-wrapped vault descriptor or authHash' });
+    loginOk(req, body.username);
+    zkvault.setPassphrase(target.dir, body.vault, String(body.authHash)); // keeps the recovery verifier
     const token = newSession(null, SESSION_TTL, { dir: target.dir, userId: target.user.id, username: target.user.username, admin: target.user.admin });
     return sendJSON(res, 200, { ok: true, vault: zkvault.getVault(target.dir), csrf: sessions.get(token).csrf }, { 'Set-Cookie': sessionCookie(token, req) });
   }

@@ -183,20 +183,25 @@ the server-side conveniences that depend on reading your content are the price.
   passphrase** (the DEK is memory-only — correct for zero-knowledge) → login →
   decrypts; wrong passphrase rejected; and the note body/title appear **only as
   ciphertext** on the server's disk.
-  - *Deliberately not in the thin client yet:* full-text search, tasks/
-    reminders, attachments, the offline viewer and export (they move to the
-    browser in a follow-up slice), and a **forgot-passphrase recovery UI** — the
-    recovery *slot* exists in every vault, but recovery needs the server to hand
-    back the vault descriptor without a login; that requires a small protocol
-    addition (a recovery-key verifier gating `GET` of the descriptor) so the
-    descriptor isn't exposed unauthenticated. The recovery key is shown and must
-    be saved at registration.
   - *`drive-browser` / `drive-hybrid`:* their browser-side blob I/O (and the
     server token-broker for hybrid) build on this client + `lib/drive.js`; still
     pending. `drive-server` already works with this client unchanged.
-- **Phase 3b — move the rest of the readers into the browser.** Search, tasks/
-  reminders, the offline viewer, and export, re-implemented client-side against
-  decrypted data; plus forgot-passphrase recovery and the browser Drive backends.
+- **Phase 3b (part 1) — recovery + search. ✅ Done.**
+  - **Forgot-passphrase recovery.** `e2e-crypto` adds a recovery credential
+    (`deriveRecoveryAuth`) and `recoverAndRewrap` (unwrap via the recovery slot,
+    re-wrap the same DEK under a new passphrase). The server stores a recovery
+    verifier and gates descriptor release: `POST /api/e2e/recover/begin` proves
+    the recovery key and returns the descriptor; `/recover/commit` stores the
+    re-wrapped descriptor and signs in — so the descriptor is never exposed to
+    an anonymous caller. Verified in-browser: recover with the key → new
+    passphrase → notes decrypt; old passphrase rejected.
+  - **Title search** in the client note list.
+  - Mode isolation is pinned by `test/mode-isolation.test.js`: a default server
+    exposes no `/api/e2e` surface and keeps its normal flow; an E2E server
+    disables the legacy routes and serves the ZK client shell.
+- **Phase 3b (part 2) — remaining readers.** Full-text (body) search, tasks/
+  reminders, the offline viewer, export and attachments, re-implemented
+  client-side; plus the browser Drive backends (`drive-browser` / `drive-hybrid`).
 - **Phase 4 — migration + cleanup.** A tool that unlocks a server-side vault
   with the passphrase and re-encrypts it into an E2E vault; retire or clearly
   disable the features that can't survive; SRI/pinning for the delivered JS.

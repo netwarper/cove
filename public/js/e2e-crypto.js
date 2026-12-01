@@ -130,6 +130,10 @@
 
     const recoveryBytes = randomBytes(RECOVERY_LEN);
     const recKey = await aesKey(await hkdf(recoveryBytes, 'cove/recovery/v1', 32));
+    // A separate credential derived from the recovery key so the server can gate
+    // release of the vault descriptor during recovery, without ever seeing the
+    // recovery key or being able to decrypt anything.
+    const recoveryAuthHash = toB64(await hkdf(recoveryBytes, 'cove/recovery-auth/v1', 32));
 
     const vault = {
       v: VERSION,
@@ -139,7 +143,31 @@
         recovery: await encryptBytes(recKey, dekRaw),
       },
     };
-    return { vault, dek, authHash, recoveryKey: toRecoveryString(recoveryBytes) };
+    return { vault, dek, authHash, recoveryKey: toRecoveryString(recoveryBytes), recoveryAuthHash };
+  }
+
+  // The recovery credential for the server, derived from a recovery key the user
+  // typed (the recovery counterpart of deriveAuthHash).
+  async function deriveRecoveryAuth(recoveryKey) {
+    return toB64(await hkdf(fromRecoveryString(recoveryKey), 'cove/recovery-auth/v1', 32));
+  }
+
+  // Forgot-passphrase recovery: unwrap the DEK via the recovery slot, then
+  // re-wrap it under a NEW passphrase (new salt + authHash). Data is untouched;
+  // the recovery slot is preserved so the same recovery key keeps working.
+  async function recoverAndRewrap(vault, recoveryKey, newPassphrase) {
+    const recKey = await aesKey(await hkdf(fromRecoveryString(recoveryKey), 'cove/recovery/v1', 32));
+    let dekRaw;
+    try { dekRaw = await decryptBytes(recKey, vault.slots.recovery); }
+    catch (_e) { throw new Error('invalid recovery key'); }
+    const newSalt = randomBytes(SALT_LEN);
+    const { encKey, authHash } = await splitMaster(await deriveMasterBits(newPassphrase, newSalt, PBKDF2_ITERS));
+    const next = {
+      v: VERSION,
+      kdf: { alg: 'PBKDF2-SHA256', iters: PBKDF2_ITERS, salt: toB64(newSalt) },
+      slots: Object.assign({}, vault.slots, { pass: await encryptBytes(encKey, dekRaw) }),
+    };
+    return { vault: next, authHash, dek: await aesKey(dekRaw) };
   }
 
   // Compute just the server login credential from a passphrase + the KDF params
@@ -194,6 +222,7 @@
   return {
     VERSION, PBKDF2_ITERS,
     createVault, unlock, unlockWithRecovery, changePassphrase, deriveAuthHash,
+    deriveRecoveryAuth, recoverAndRewrap,
     encryptJSON, decryptJSON, encryptBytes, decryptBytes,
     // low-level helpers exposed for tests / callers
     _toB64: toB64, _fromB64: fromB64, _toRecoveryString: toRecoveryString, _fromRecoveryString: fromRecoveryString,

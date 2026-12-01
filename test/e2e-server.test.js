@@ -78,7 +78,7 @@ function walk(dir, acc) { for (const n of fs.readdirSync(dir)) { const p = path.
 
     // Browser-side: build the vault, register sending ONLY the descriptor + authHash.
     const made = await E2E.createVault(PASS);
-    r = await alice.req('POST', '/api/e2e/register', { username: 'alice', vault: made.vault, authHash: made.authHash });
+    r = await alice.req('POST', '/api/e2e/register', { username: 'alice', vault: made.vault, authHash: made.authHash, recoveryAuthHash: made.recoveryAuthHash });
     t.eq(r.status, 200, 'first user registers');
     t.eq(r.json.admin, true, 'first user is admin');
 
@@ -170,6 +170,26 @@ function walk(dir, acc) { for (const n of fs.readdirSync(dir)) { const p = path.
     const dek3 = (await E2E.unlock(r.json.vault, NEWPASS)).dek;
     r = await fresh.req('GET', '/api/e2e/blob/note-1');
     t.eq((await E2E.decryptJSON(dek3, r.json)).body, PLAINTEXT, 'data still decrypts after the passphrase change (DEK preserved)');
+
+    // forgot-passphrase recovery: the descriptor is gated by the recovery key,
+    // re-wraps under a brand-new passphrase, and the data survives.
+    const rc = makeClient(port);
+    r = await rc.req('POST', '/api/e2e/recover/begin', { username: 'alice', recoveryAuthHash: 'not-the-recovery-hash' });
+    t.eq(r.status, 401, 'recovery is refused without the right recovery credential');
+    r = await rc.req('POST', '/api/e2e/recover/begin', { username: 'alice', recoveryAuthHash: made.recoveryAuthHash });
+    t.eq(r.status, 200, 'the recovery credential releases the vault descriptor');
+    const RECPASS = 'alice recovered passphrase';
+    const rewrapped = await E2E.recoverAndRewrap(r.json.vault, made.recoveryKey, RECPASS);
+    r = await rc.req('POST', '/api/e2e/recover/commit', { username: 'alice', recoveryAuthHash: made.recoveryAuthHash, vault: rewrapped.vault, authHash: rewrapped.authHash });
+    t.eq(r.status, 200, 'recovery commit succeeds and signs in');
+    // the recovered passphrase now logs in from a clean client, and data decrypts
+    const after = makeClient(port);
+    r = await after.req('POST', '/api/e2e/prelogin', { username: 'alice' });
+    r = await after.req('POST', '/api/e2e/login', { username: 'alice', authHash: await E2E.deriveAuthHash(RECPASS, r.json.kdf) });
+    t.eq(r.status, 200, 'the recovered passphrase logs in');
+    const dek4 = (await E2E.unlock(r.json.vault, RECPASS)).dek;
+    r = await after.req('GET', '/api/e2e/blob/note-1');
+    t.eq((await E2E.decryptJSON(dek4, r.json)).body, PLAINTEXT, 'notes decrypt after a passphrase recovery (DEK preserved)');
   } catch (ex) {
     t.ok(false, 'unexpected exception: ' + ex.stack + '\n--- server log ---\n' + log);
   } finally {
