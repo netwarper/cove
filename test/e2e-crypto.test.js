@@ -21,6 +21,15 @@ const t = harness('e2e-crypto');
   const blob = await E2E.encryptJSON(made.dek, note);
   t.ok(blob.iv && blob.ct && !JSON.stringify(blob).includes('launch codes'), 'ciphertext does not leak plaintext');
 
+  // binary round-trip (attachments): encryptBytes/decryptBytes preserve bytes
+  const raw = new Uint8Array([0, 1, 2, 255, 128, 64, 13, 10, 0, 200]);
+  const encBin = await E2E.encryptBytes(made.dek, raw);
+  const decBin = await E2E.decryptBytes(made.dek, encBin);
+  t.eq(Array.from(decBin).join(','), Array.from(raw).join(','), 'encryptBytes/decryptBytes round-trips arbitrary bytes');
+  let binTamper = false;
+  try { await E2E.decryptBytes(made.dek, { iv: encBin.iv, ct: E2E._toB64((() => { const u = E2E._fromB64(encBin.ct); u[0] ^= 1; return u; })()) }); } catch (_e) { binTamper = true; }
+  t.ok(binTamper, 'tampered attachment bytes fail to decrypt');
+
   const opened = await E2E.unlock(made.vault, PASS);
   t.eq(opened.authHash, made.authHash, 'unlock derives the same authHash as creation (stable login credential)');
   // deriveAuthHash (prelogin path) matches what unlock/create produce

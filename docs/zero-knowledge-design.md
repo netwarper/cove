@@ -214,8 +214,15 @@ the server-side conveniences that depend on reading your content are the price.
   file in the browser. The Markdown formatter is a pure module
   (`public/js/e2e-export.js`), unit-tested (`e2e-export`, 12); body search +
   export verified in a real browser.
-- **Phase 3b (part 4) — remaining.** Offline viewer, attachments, task
-  recurrence, and the browser Drive backends (`drive-browser` / `drive-hybrid`).
+- **Phase 3b (part 4) — attachments. ✅ Done.** Attach files to a note from the
+  editor: each file is encrypted client-side (`encryptBytes`) into its own
+  `att-<id>` blob; the note keeps only `{id,name,type,size}` metadata. Images
+  show as thumbnails (decrypted to an object URL), other files download on
+  click; a 5 MB per-file cap. Binary round-trip is unit-tested (`e2e-crypto`);
+  verified in a real browser: attach → persist across reload+login → download
+  with exact bytes → and the file content never appears on the server's disk.
+- **Phase 3b (part 5) — remaining.** Offline viewer, task recurrence, and the
+  browser Drive backends (`drive-browser` / `drive-hybrid`).
 - **Phase 4 — migration + cleanup.** A tool that unlocks a server-side vault
   with the passphrase and re-encrypts it into an E2E vault; retire or clearly
   disable the features that can't survive; SRI/pinning for the delivered JS.

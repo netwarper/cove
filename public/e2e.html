@@ -62,6 +62,14 @@
   .task-row.done .tx { text-decoration:line-through; color:var(--muted); }
   .task-row .due { font-size:12px; color:var(--muted); }
   .task-row .del { background:none; border:0; color:var(--muted); font-size:16px; }
+  .attlist { display:flex; flex-wrap:wrap; gap:8px; margin-top:10px; }
+  .att { position:relative; border:1px solid var(--border); border-radius:8px; background:var(--panel2); overflow:hidden; }
+  .att img { display:block; width:88px; height:88px; object-fit:cover; cursor:pointer; }
+  .att.file { display:flex; align-items:center; gap:8px; padding:8px 10px; font-size:13px; cursor:pointer; max-width:220px; }
+  .att.file .fn { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  .att .attdel { position:absolute; top:2px; right:2px; background:rgba(0,0,0,.55); color:#fff; border:0; border-radius:50%; width:20px; height:20px; line-height:18px; font-size:13px; cursor:pointer; }
+  .att.file .attdel { position:static; background:none; color:var(--muted); }
+  .attachbtn { background:var(--panel2); border:1px solid var(--border); color:var(--ink); border-radius:8px; padding:6px 10px; font-size:13px; }
   @media (max-width:760px){ .layout{ grid-template-columns:1fr; } .col{ display:none; } }
 </style>
 </head>
@@ -127,7 +135,13 @@
         <div id="editor" class="edit hidden">
           <input id="noteTitle" class="title" placeholder="Title">
           <textarea id="noteBody" placeholder="Write your note… (encrypted on this device before it's stored)"></textarea>
-          <div class="bar"><span class="save" id="saveState"></span><button id="deleteNoteBtn">Delete</button></div>
+          <div id="attList" class="attlist"></div>
+          <div class="bar">
+            <input id="attFile" type="file" style="display:none">
+            <button id="attachBtn" type="button" class="attachbtn">📎 Attach</button>
+            <span class="save" id="saveState"></span>
+            <button id="deleteNoteBtn">Delete</button>
+          </div>
         </div>
         <div id="tasksView" class="edit hidden">
           <input class="title" value="Tasks" readonly style="pointer-events:none">

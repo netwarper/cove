@@ -14,6 +14,8 @@
   var T = window.CoveE2ETasks;
   var X = window.CoveE2EExport;
   var $ = function (id) { return document.getElementById(id); };
+  var randHex = function () { var u = new Uint8Array(8); crypto.getRandomValues(u); return Array.prototype.map.call(u, function (x) { return ('0' + x.toString(16)).slice(-2); }).join(''); };
+  var MAX_ATT = 5 * 1024 * 1024; // 5 MB per attachment
   var esc = function (s) { return String(s == null ? '' : s).replace(/[&<>"]/g, function (c) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]; }); };
 
   var state = { csrf: null, dek: null, username: null, index: null, indexVersion: 0, wsId: null, noteId: null, note: null, multiuser: true, registration: 'closed', initialized: false, registerMode: false, tasks: null, tasksVersion: 0, viewTasks: false, bodyCache: {} };
@@ -174,7 +176,7 @@
       el.appendChild(b);
     });
   }
-  function clearEditor() { state.noteId = null; state.note = null; $('noteTitle').value = ''; $('noteBody').value = ''; $('editor').classList.add('hidden'); if (!state.viewTasks) $('noDoc').classList.remove('hidden'); }
+  function clearEditor() { state.noteId = null; state.note = null; $('noteTitle').value = ''; $('noteBody').value = ''; $('attList').innerHTML = ''; $('editor').classList.add('hidden'); if (!state.viewTasks) $('noDoc').classList.remove('hidden'); }
 
   async function openNote(id) {
     var b = await getBlob('note-' + id);
@@ -185,11 +187,13 @@
     $('tasksView').classList.add('hidden'); state.viewTasks = false;
     $('noDoc').classList.add('hidden'); $('editor').classList.remove('hidden');
     $('noteTitle').value = state.note.title || ''; $('noteBody').value = state.note.body || '';
+    if (!Array.isArray(state.note.attachments)) state.note.attachments = [];
+    renderAttachments();
     renderNotes();
   }
   async function createNote() {
-    var id = (crypto.getRandomValues(new Uint8Array(8))); id = Array.prototype.map.call(id, function (x) { return ('0' + x.toString(16)).slice(-2); }).join('');
-    var note = { id: id, wsId: state.wsId, title: 'Untitled', body: '', updatedAt: Date.now() };
+    var id = randHex();
+    var note = { id: id, wsId: state.wsId, title: 'Untitled', body: '', updatedAt: Date.now(), attachments: [] };
     var enc = await E2E.encryptJSON(state.dek, note);
     must(await putBlob('note-' + id, enc));
     state.bodyCache[id] = '';
@@ -198,6 +202,7 @@
     $('tasksView').classList.add('hidden'); state.viewTasks = false;
     $('noDoc').classList.add('hidden'); $('editor').classList.remove('hidden');
     $('noteTitle').value = note.title; $('noteBody').value = ''; $('noteTitle').focus(); $('noteTitle').select();
+    renderAttachments();
     renderNotes();
   }
   function scheduleSave() { clearTimeout(saveTimer); saveTimer = setTimeout(saveNote, 600); $('saveState').textContent = 'saving…'; }
@@ -221,6 +226,58 @@
     await mutateIndex(function (ix) { ix.notes = ix.notes.filter(function (n) { return n.id !== id; }); });
     clearEditor(); renderNotes();
   }
+  // ---- attachments (each file is its own DEK-encrypted blob; the note keeps
+  //      only { id, name, type, size } metadata) ----
+  function readFileBytes(file) { return new Promise(function (res, rej) { var fr = new FileReader(); fr.onload = function () { res(new Uint8Array(fr.result)); }; fr.onerror = function () { rej(new Error('could not read the file')); }; fr.readAsArrayBuffer(file); }); }
+  async function handleAttach(file) {
+    if (!file || !state.note) return;
+    if (file.size > MAX_ATT) { $('saveState').textContent = 'file too large (max 5 MB)'; return; }
+    $('saveState').textContent = 'encrypting…';
+    try {
+      var bytes = await readFileBytes(file);
+      var id = randHex();
+      must(await putBlob('att-' + id, await E2E.encryptBytes(state.dek, bytes)));
+      state.note.attachments.push({ id: id, name: file.name || 'file', type: file.type || 'application/octet-stream', size: file.size });
+      await saveNote();
+      renderAttachments();
+      $('saveState').textContent = 'saved ✓';
+    } catch (e) { $('saveState').textContent = 'attach failed: ' + e.message; }
+  }
+  async function fetchAttBytes(att) { var b = await getBlob('att-' + att.id); if (!b) throw new Error('attachment is missing'); return E2E.decryptBytes(state.dek, b); }
+  async function loadImage(att, img) { try { var url = URL.createObjectURL(new Blob([await fetchAttBytes(att)], { type: att.type })); img.src = url; } catch (_e) { img.alt = '(unavailable)'; } }
+  async function downloadAttachment(att) {
+    try {
+      var url = URL.createObjectURL(new Blob([await fetchAttBytes(att)], { type: att.type || 'application/octet-stream' }));
+      var a = document.createElement('a'); a.href = url; a.download = att.name || 'attachment'; document.body.appendChild(a); a.click(); a.remove();
+      setTimeout(function () { URL.revokeObjectURL(url); }, 1500);
+    } catch (e) { alert('Could not open attachment: ' + e.message); }
+  }
+  async function deleteAttachment(id) {
+    if (!confirm('Remove this attachment?')) return;
+    try { await delBlob('att-' + id); state.note.attachments = state.note.attachments.filter(function (a) { return a.id !== id; }); await saveNote(); renderAttachments(); }
+    catch (e) { alert('Could not remove the attachment: ' + e.message); }
+  }
+  function renderAttachments() {
+    var el = $('attList'); el.innerHTML = '';
+    var list = (state.note && state.note.attachments) || [];
+    list.forEach(function (att) {
+      var del = document.createElement('button'); del.className = 'attdel'; del.textContent = '×'; del.title = 'Remove'; del.onclick = function (ev) { ev.stopPropagation(); deleteAttachment(att.id); };
+      var wrap = document.createElement('div');
+      if (att.type && att.type.indexOf('image/') === 0) {
+        wrap.className = 'att';
+        var img = document.createElement('img'); img.alt = att.name; img.title = att.name + ' — click to open';
+        img.onclick = function () { downloadAttachment(att); };
+        wrap.appendChild(img); wrap.appendChild(del); el.appendChild(wrap);
+        loadImage(att, img);
+      } else {
+        wrap.className = 'att file'; wrap.title = att.name + ' — click to download';
+        var fn = document.createElement('span'); fn.className = 'fn'; fn.textContent = '📄 ' + att.name;
+        fn.onclick = function () { downloadAttachment(att); };
+        wrap.appendChild(fn); wrap.appendChild(del); el.appendChild(wrap);
+      }
+    });
+  }
+
   async function addWorkspace() {
     var name = prompt('New workspace name:'); if (!name) return;
     var id = name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') + '-' + Date.now().toString(36);
@@ -347,6 +404,8 @@
       if (state.search.trim().length >= 2) { await ensureBodies(); renderNotes(); } // then include bodies
     });
     $('exportBtn').addEventListener('click', exportMd);
+    $('attachBtn').addEventListener('click', function () { $('attFile').click(); });
+    $('attFile').addEventListener('change', function (e) { var f = e.target.files && e.target.files[0]; if (f) handleAttach(f); e.target.value = ''; });
     $('tasksBtn').addEventListener('click', function () { if (state.viewTasks) closeTasks(); else openTasks(); });
     $('addTaskBtn').addEventListener('click', addTask);
     $('taskText').addEventListener('keydown', function (e) { if (e.key === 'Enter') { e.preventDefault(); addTask(); } });
