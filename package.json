@@ -7,7 +7,7 @@
   "repository": { "type": "git", "url": "https://github.com/netwarper/cove.git" },
   "scripts": {
     "start": "node server.js",
-    "test": "node test/functional.test.js && node test/security.test.js && node test/config.test.js && node test/backup.test.js && node test/viewer.test.js && node test/transcribe.test.js && node test/summarize.test.js && node test/tasks.test.js && node test/taskparse.test.js && node test/update.test.js && node test/users.test.js && node test/multiuser.test.js && node test/import.test.js && node test/e2e-crypto.test.js && node test/blobstore.test.js && node test/zkvault.test.js && node test/e2e-server.test.js && node test/drive.test.js && node test/e2e-drive.test.js && node test/mode-isolation.test.js && node test/e2e-tasks.test.js && node test/e2e-export.test.js && node test/e2e-viewer.test.js",
+    "test": "node test/functional.test.js && node test/security.test.js && node test/config.test.js && node test/backup.test.js && node test/viewer.test.js && node test/transcribe.test.js && node test/summarize.test.js && node test/tasks.test.js && node test/taskparse.test.js && node test/update.test.js && node test/users.test.js && node test/multiuser.test.js && node test/import.test.js && node test/e2e-crypto.test.js && node test/blobstore.test.js && node test/zkvault.test.js && node test/e2e-server.test.js && node test/drive.test.js && node test/e2e-drive.test.js && node test/e2e-drive-client.test.js && node test/mode-isolation.test.js && node test/e2e-tasks.test.js && node test/e2e-export.test.js && node test/e2e-viewer.test.js",
     "test:functional": "node test/functional.test.js",
     "test:security": "node test/security.test.js",
     "test:config": "node test/config.test.js",

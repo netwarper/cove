@@ -163,6 +163,10 @@ function waitHealthy(port) { return new Promise((resolve) => { let n = 0; const 
     t.eq(cb.status, 302, 'the OAuth callback stores the token and redirects');
     r = await alice.req('GET', '/api/drive/status');
     t.eq(r.json.connected, true, 'status: connected after the callback');
+    // the token broker hands out a short-lived Drive access token (drive-hybrid
+    // uses this from the browser; the endpoint works in any drive mode)
+    r = await alice.req('GET', '/api/drive/token');
+    t.ok(r.status === 200 && r.json.access_token, 'broker returns a Drive access token after connect');
 
     // the refresh token is stored encrypted on disk, not in the clear
     const tokFile = fs.readFileSync(path.join(DATA, 'users', fs.readdirSync(path.join(DATA, 'users'))[0], 'drive-token.enc'), 'utf8');

@@ -18,7 +18,7 @@
   var MAX_ATT = 5 * 1024 * 1024; // 5 MB per attachment
   var esc = function (s) { return String(s == null ? '' : s).replace(/[&<>"]/g, function (c) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]; }); };
 
-  var state = { csrf: null, dek: null, username: null, index: null, indexVersion: 0, wsId: null, noteId: null, note: null, multiuser: true, registration: 'closed', initialized: false, registerMode: false, tasks: null, tasksVersion: 0, viewTasks: false, bodyCache: {} };
+  var state = { csrf: null, dek: null, username: null, index: null, indexVersion: 0, wsId: null, noteId: null, note: null, multiuser: true, registration: 'closed', initialized: false, registerMode: false, tasks: null, tasksVersion: 0, viewTasks: false, bodyCache: {}, storage: 'disk', drive: null };
   var saveTimer = null;
 
   // ---- HTTP ----
@@ -30,10 +30,36 @@
   }
   function must(r) { if (r.status < 200 || r.status >= 300) throw new Error((r.json && r.json.error) || ('HTTP ' + r.status)); return r.json; }
 
-  // ---- blobs ----
-  function getBlob(id) { return req('GET', '/api/e2e/blob/' + encodeURIComponent(id)).then(function (r) { return r.status === 404 ? null : must(r); }); }
-  function putBlob(id, blob, ifVersion) { var b = { iv: blob.iv, ct: blob.ct }; if (ifVersion != null) b.ifVersion = ifVersion; return req('PUT', '/api/e2e/blob/' + encodeURIComponent(id), b).then(function (r) { return r; }); }
-  function delBlob(id) { return req('DELETE', '/api/e2e/blob/' + encodeURIComponent(id)); }
+  // ---- blobs (backend chosen by storage mode) ----
+  // null → the server's /api/e2e/blob routes (disk / drive-server, where the
+  // server relays ciphertext). Set → a browser-direct Drive store (drive-hybrid),
+  // so blobs go straight from here to the user's Drive and the server is out of
+  // the data path. Both speak the same {iv,ct,version} contract.
+  var blobStore = null;
+  var driveTok = { value: null, exp: 0 };
+  async function getDriveToken() {
+    if (driveTok.value && driveTok.exp > Date.now() + 15000) return driveTok.value;
+    var r = must(await req('GET', '/api/drive/token'));
+    driveTok.value = r.access_token; driveTok.exp = Date.now() + ((r.expires_in || 3000) * 1000);
+    return driveTok.value;
+  }
+  async function getBlob(id) {
+    if (blobStore) return blobStore.get(id);
+    var r = await req('GET', '/api/e2e/blob/' + encodeURIComponent(id));
+    return r.status === 404 ? null : must(r);
+  }
+  async function putBlob(id, blob, ifVersion) {
+    if (blobStore) {
+      try { return { status: 200, json: await blobStore.put(id, { iv: blob.iv, ct: blob.ct }, ifVersion) }; }
+      catch (e) { return { status: e.status || 400, json: e.status === 409 ? { current: e.current } : { error: e.message } }; }
+    }
+    var b = { iv: blob.iv, ct: blob.ct }; if (ifVersion != null) b.ifVersion = ifVersion;
+    return req('PUT', '/api/e2e/blob/' + encodeURIComponent(id), b);
+  }
+  async function delBlob(id) {
+    if (blobStore) return blobStore.del(id);
+    return req('DELETE', '/api/e2e/blob/' + encodeURIComponent(id));
+  }
 
   // Encrypt + write the index with optimistic concurrency; on a conflict reload
   // the latest and re-apply the mutation once.
@@ -139,6 +165,15 @@
   }
 
   async function enterApp() {
+    // Learn the storage mode now that we're authenticated.
+    var st = (await req('GET', '/api/status')).json || {};
+    state.storage = st.storage || 'disk'; state.drive = st.drive || null;
+    if (state.storage === 'drive-hybrid') {
+      var ds = (await req('GET', '/api/drive/status')).json || {};
+      if (!ds.connected) { $('connectModal').classList.remove('hidden'); return; } // finish after OAuth
+      blobStore = window.CoveE2EDrive.makeDriveStore({ getToken: getDriveToken, apiBase: (state.drive && state.drive.apiBase) || undefined, uploadBase: (state.drive && state.drive.uploadBase) || undefined });
+    }
+    $('connectModal').classList.add('hidden');
     $('authGate').classList.add('hidden'); $('app').classList.remove('hidden');
     $('whoami').textContent = state.username;
     await loadIndex();
@@ -431,6 +466,10 @@
     });
     $('exportBtn').addEventListener('click', exportMd);
     $('offlineBtn').addEventListener('click', downloadOffline);
+    $('connectDriveBtn').addEventListener('click', async function () {
+      try { var r = must(await req('GET', '/api/drive/authorize')); window.location.href = r.url; } // Google → /api/drive/callback → back here
+      catch (e) { alert('Could not start Google sign-in: ' + e.message); }
+    });
     $('attachBtn').addEventListener('click', function () { $('attFile').click(); });
     $('attFile').addEventListener('change', function (e) { var f = e.target.files && e.target.files[0]; if (f) handleAttach(f); e.target.value = ''; });
     $('tasksBtn').addEventListener('click', function () { if (state.viewTasks) closeTasks(); else openTasks(); });

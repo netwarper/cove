@@ -102,6 +102,18 @@ function driveOpts() {
   if (process.env.DRIVE_UPLOAD_BASE) o.uploadBase = process.env.DRIVE_UPLOAD_BASE;
   return o;
 }
+// In drive-hybrid the browser fetches Drive directly, so the page's CSP must
+// allow connecting to the Drive API host (Google by default, or the configured
+// bases for self-host/tests). Other modes keep connect-src locked to 'self'.
+const CSP_CONNECT = (function () {
+  if (!(E2E && E2E_STORAGE === 'drive-hybrid')) return "'self'";
+  function originOf(u) { try { return new URL(u).origin; } catch (_e) { return null; } }
+  const hosts = new Set(["'self'"]);
+  const api = process.env.DRIVE_API_BASE ? originOf(process.env.DRIVE_API_BASE) : 'https://www.googleapis.com';
+  const up = process.env.DRIVE_UPLOAD_BASE ? originOf(process.env.DRIVE_UPLOAD_BASE) : 'https://www.googleapis.com';
+  if (api) hosts.add(api); if (up) hosts.add(up);
+  return Array.from(hosts).join(' ');
+})();
 const driveTokenCache = new Map();   // refreshToken -> { token, exp }
 const pendingDriveOAuth = new Map();  // state -> { dir, exp } (connect flow, survives cookie-less redirect)
 // A loopback bind is reachable only from this machine; anything else (0.0.0.0,
@@ -303,7 +315,7 @@ function send(res, status, body, headers = {}) {
     'X-Frame-Options': 'DENY',
     'Referrer-Policy': 'no-referrer',
     'Content-Security-Policy':
-      "default-src 'self'; img-src 'self' data: blob:; media-src 'self' data: blob:; " +
+      "default-src 'self'; connect-src " + CSP_CONNECT + "; img-src 'self' data: blob:; media-src 'self' data: blob:; " +
       "style-src 'self' 'unsafe-inline'; script-src 'self' 'wasm-unsafe-eval'; " +
       "worker-src 'self' blob:; object-src 'none'; " +
       "base-uri 'none'; form-action 'self'; frame-ancestors 'none'",
@@ -881,6 +893,10 @@ async function handleE2E(req, res, pathname, query) {
       initialized: users.countUsers(DATA_DIR) > 0,
       authenticated: !!s, csrf: s ? s.csrf : null,
       user: s ? { username: s.username, admin: !!s.admin } : null,
+      storage: E2E_STORAGE,
+      // In drive-hybrid the browser talks to Drive directly; tell it where
+      // (base URLs come from env for self-host/tests; empty → Google defaults).
+      drive: E2E_STORAGE === 'drive-hybrid' ? { apiBase: process.env.DRIVE_API_BASE || null, uploadBase: process.env.DRIVE_UPLOAD_BASE || null } : null,
       instance: { name: CFG.name, url: CFG.url, version: APP_VERSION, e2e: true },
     });
   }
@@ -991,12 +1007,23 @@ async function handleE2E(req, res, pathname, query) {
     return sendJSON(res, 200, { ok: true });
   }
 
-  // ---- Google Drive connect (drive-server storage) ----
+  // ---- Google Drive connect (drive-server stores server-side; drive-hybrid
+  //      lets the browser store directly using tokens the server brokers) ----
+  const driveMode = E2E_STORAGE === 'drive-server' || E2E_STORAGE === 'drive-hybrid';
   if (pathname === '/api/drive/status' && m === 'GET') {
-    return sendJSON(res, 200, { storage: E2E_STORAGE, connected: E2E_STORAGE === 'drive-server' ? !!readUserRefreshToken(session.dir) : null });
+    return sendJSON(res, 200, { storage: E2E_STORAGE, connected: driveMode ? !!readUserRefreshToken(session.dir) : null });
+  }
+  // Hand the browser a short-lived Drive access token (drive-hybrid): the server
+  // keeps the refresh token; the browser does blob I/O straight to Drive.
+  if (pathname === '/api/drive/token' && m === 'GET') {
+    if (!driveMode) return sendJSON(res, 400, { error: 'not applicable for this storage mode' });
+    const rt = readUserRefreshToken(session.dir);
+    if (!rt) return sendJSON(res, 409, { error: 'Google Drive is not connected for this account' });
+    try { const tok = await drive.refreshAccessToken(driveOpts(), rt); return sendJSON(res, 200, { access_token: tok.access_token, expires_in: tok.expires_in || 3000 }); }
+    catch (e) { return sendJSON(res, 502, { error: 'could not obtain a Drive access token: ' + e.message }); }
   }
   if (pathname === '/api/drive/authorize' && m === 'GET') {
-    if (E2E_STORAGE !== 'drive-server') return sendJSON(res, 400, { error: 'Drive connect is only used with E2E_STORAGE=drive-server' });
+    if (!driveMode) return sendJSON(res, 400, { error: 'Drive connect is only used with a Google Drive storage mode' });
     const state = crypto.randomBytes(18).toString('base64url');
     pendingDriveOAuth.set(state, { dir: session.dir, exp: Date.now() + 10 * 60 * 1000 });
     return sendJSON(res, 200, { url: drive.authorizeUrl(Object.assign(driveOpts(), { state })) });
@@ -1365,12 +1392,12 @@ function startServer() {
 
   // Validate the zero-knowledge storage backend before accepting traffic.
   if (E2E) {
-    if (!['disk', 'drive-server'].includes(E2E_STORAGE)) {
-      console.error(`\n  Cannot start in zero-knowledge mode: E2E_STORAGE='${E2E_STORAGE}' has no server-side store.`);
-      console.error('  Use E2E_STORAGE=disk or drive-server. (drive-browser / drive-hybrid do blob I/O in the browser — client phase.)\n');
+    if (!['disk', 'drive-server', 'drive-hybrid'].includes(E2E_STORAGE)) {
+      console.error(`\n  Cannot start in zero-knowledge mode: E2E_STORAGE='${E2E_STORAGE}' is not supported.`);
+      console.error('  Use E2E_STORAGE=disk, drive-server, or drive-hybrid. (drive-browser needs no server and is not a server mode.)\n');
       process.exit(1);
     }
-    if (E2E_STORAGE === 'drive-server' && !(DRIVE_CLIENT_ID && DRIVE_CLIENT_SECRET && DRIVE_REDIRECT_URI)) {
+    if ((E2E_STORAGE === 'drive-server' || E2E_STORAGE === 'drive-hybrid') && !(DRIVE_CLIENT_ID && DRIVE_CLIENT_SECRET && DRIVE_REDIRECT_URI)) {
       console.error('\n  E2E_STORAGE=drive-server needs DRIVE_CLIENT_ID, DRIVE_CLIENT_SECRET and DRIVE_REDIRECT_URI.');
       console.error('  See docs/google-drive-setup.md.\n');
       process.exit(1);

@@ -165,6 +165,15 @@
     </div>
   </div>
 
+  <!-- connect Google Drive (drive-hybrid) -->
+  <div id="connectModal" class="modal-bg hidden">
+    <div class="modal">
+      <h3 style="margin-top:0">Connect Google Drive</h3>
+      <p class="sub" style="color:var(--muted)">This instance stores your encrypted notes in your own Google Drive. Connect your Google account to continue — only encrypted data is written, and only to this app's private folder.</p>
+      <button class="primary" id="connectDriveBtn" style="width:100%;border:0;border-radius:8px;background:var(--accent);color:#fff;padding:10px;font-weight:600">Connect Google Drive</button>
+    </div>
+  </div>
+
   <!-- recovery key (shown once at registration) -->
   <div id="recoveryModal" class="modal-bg hidden">
     <div class="modal">
@@ -179,6 +188,7 @@
   <script src="/js/e2e-tasks.js"></script>
   <script src="/js/e2e-export.js"></script>
   <script src="/js/e2e-viewer.js"></script>
+  <script src="/js/e2e-drive-client.js"></script>
   <script src="/js/e2e-app.js"></script>
 </body>
 </html>

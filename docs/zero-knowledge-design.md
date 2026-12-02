@@ -235,9 +235,21 @@ the server-side conveniences that depend on reading your content are the price.
   (safe embedding / script-escaping); verified end-to-end by generating a copy,
   **killing the server**, opening the file and decrypting it. Attachments are
   omitted to keep the file small.
-- **Phase 3b (part 7) — remaining.** The browser Drive backends
-  (`drive-browser` / `drive-hybrid`) — their blob I/O runs in the browser on
-  `lib/drive.js`; `drive-server` already stores the vault in the user's Drive.
+- **Phase 3b (part 7) — browser Drive backend (`drive-hybrid`). ✅ Done.** The
+  server brokers OAuth tokens (`GET /api/drive/token` from the stored refresh
+  token) and the browser does its blob I/O **straight to the user's Drive** via
+  `public/js/e2e-drive-client.js` — the server is out of the data path. The
+  client's blob layer is pluggable (server routes vs browser-direct Drive,
+  chosen by `storage` in `/api/status`), a connect modal runs the one-time OAuth,
+  and the page's CSP gains `connect-src` for the Drive host only in this mode.
+  Unit-tested against a mock Drive (`e2e-drive-client`, 12); verified end-to-end
+  in a real browser against a CORS mock Google (connect → note stored
+  browser-direct in Drive as ciphertext → reload decrypts). Live use needs the
+  OAuth client in `docs/google-drive-setup.md`.
+- **Phase 3b (part 8) — optional remaining.** `drive-browser` (pure in-browser
+  OAuth, no server broker) — needs Google's token endpoint reachable from the
+  browser (the GIS SDK, or accepting periodic re-consent); deferred as the one
+  piece that can't be SDK-free + mock-verified here. Everything else is done.
 - **Phase 4 — migration + cleanup.** A tool that unlocks a server-side vault
   with the passphrase and re-encrypts it into an E2E vault; retire or clearly
   disable the features that can't survive; SRI/pinning for the delivered JS.
