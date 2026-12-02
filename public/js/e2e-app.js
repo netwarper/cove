@@ -94,9 +94,15 @@
 
   // ---- auth ----
   async function boot() {
-    var st = (await req('GET', '/api/status')).json || {};
-    state.multiuser = true; state.registration = st.registration || 'closed'; state.initialized = !!st.initialized;
-    showAuth();
+    try {
+      var st = (await req('GET', '/api/status')).json || {};
+      state.multiuser = true; state.registration = st.registration || 'closed'; state.initialized = !!st.initialized;
+      showAuth();
+    } catch (_e) {
+      // Server unreachable at load — show the gate with a note rather than a blank page.
+      showAuth();
+      $('authErr').textContent = 'Can’t reach the server. Check it’s running, then reload.';
+    }
   }
   function showAuth() {
     $('authGate').classList.remove('hidden'); $('app').classList.add('hidden');
@@ -256,6 +262,9 @@
     if (!state.noteId) return;
     if (!confirm('Delete this note? This cannot be undone.')) return;
     var id = state.noteId;
+    // remove the note's attachment blobs too, so they aren't orphaned in storage
+    var atts = (state.note && state.note.attachments) || [];
+    for (var i = 0; i < atts.length; i++) { try { await delBlob('att-' + atts[i].id); } catch (_e) { /* best effort */ } }
     await delBlob('note-' + id);
     delete state.bodyCache[id];
     await mutateIndex(function (ix) { ix.notes = ix.notes.filter(function (n) { return n.id !== id; }); });
@@ -438,8 +447,7 @@
     var np = prompt('New passphrase (min 8 chars):'); if (!np) return;
     if (np.length < 8) { alert('Too short.'); return; }
     try {
-      var pre = must(await req('POST', '/api/e2e/prelogin', { username: state.username }));
-      // fetch current descriptor via a re-login-less path: we already hold a session; get it from /api/e2e/vault
+      // We hold a session, so fetch the current descriptor directly (no prelogin).
       var v = must(await req('GET', '/api/e2e/vault')).vault;
       var changed = await E2E.changePassphrase(v, cur, np);
       must(await req('POST', '/api/e2e/passphrase', { vault: changed.vault, authHash: changed.authHash }));
