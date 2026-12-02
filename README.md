@@ -287,19 +287,46 @@ The app is intentionally easy to relocate:
 
 ---
 
-## Hosting remotely (later)
+## Hosting on a server
 
-The app is built so this is a configuration change, not a rewrite:
+You can run Cove on a server and reach it from anywhere — over **TLS only**
+(unlock is server-side, so the passphrase travels to the server; Cove refuses to
+bind to a non-loopback address over plain HTTP). Two ways to add TLS:
 
-1. Run it behind a TLS-terminating reverse proxy (nginx, Caddy, a PaaS, etc.).
-2. Set `HOST=0.0.0.0` and a `PORT`, keep the proxy as the only public entry point.
-3. Add the `Secure` attribute to the session cookie (one line in `sessionCookie()`
-   in `server.js`) once you are always on HTTPS.
-4. The encryption-at-rest model already means the server never persists the key —
-   users unlock with their passphrase per session.
+- **Built-in HTTPS:** `TLS_CERT=/path/fullchain.pem TLS_KEY=/path/privkey.pem HOST=0.0.0.0 PORT=443 node server.js`
+- **Behind a reverse proxy** (Caddy/nginx, auto-certs): `TRUST_PROXY=1 COOKIE_SECURE=always` on loopback.
 
-See the [environment / hosting docs](https://code.claude.com/docs/en/claude-code-on-the-web)
-for how network policies work in managed environments.
+A hardened `systemd` unit and a `.env.example` are in [`deploy/`](deploy/), and the
+full guide — reverse-proxy configs, firewalling, and migrating an existing
+Google-Drive-backed vault to a server — is in
+[`docs/server-hosting.md`](docs/server-hosting.md).
+
+**Multiple users** (`MULTIUSER=1`): each person gets their own username and a
+separately encrypted vault; the first account is the admin, and `REGISTRATION`
+(`closed` / `invite` / `open`) controls who else can join.
+
+## Zero-knowledge mode (the host can't read your notes)
+
+The modes above keep the data encrypted against Google and a stolen disk, but the
+**server** still decrypts in memory while unlocked. For a server that can **never**
+read your notes, run with `E2E=1`: a dedicated client encrypts and decrypts
+entirely in the browser, and the server (and any Google Drive behind it) only
+ever hold ciphertext. It supports notes (title + body search), tasks (reminders +
+recurrence), encrypted attachments, Markdown export, a standalone offline viewer,
+and forgot-passphrase recovery. Choose where the ciphertext lives with
+`E2E_STORAGE`:
+
+| `E2E_STORAGE` | Where blobs live | Server in the data path? |
+|---------------|------------------|--------------------------|
+| `disk` (default) | the server's `DATA_DIR` | yes (ciphertext only) |
+| `drive-server` | the user's Google Drive, via the server | yes (ciphertext only) |
+| `drive-hybrid` | the user's Google Drive, written by the browser | no — server only brokers OAuth tokens |
+
+The Google Drive modes need a one-time OAuth client — see
+[`docs/google-drive-setup.md`](docs/google-drive-setup.md) — and the design,
+threat model and feature trade-offs are in
+[`docs/zero-knowledge-design.md`](docs/zero-knowledge-design.md). Zero-knowledge
+mode is strictly opt-in; a normal install is unchanged.
 
 ---
 
@@ -320,6 +347,18 @@ All optional, via environment variables (or a `.env` file):
 | `AUTO_BACKUP_DIR` | _(off)_ | Enable scheduled encrypted backups to this directory (use a different disk/folder) |
 | `AUTO_BACKUP_HOURS` | `24` | Hours between automatic backups |
 | `AUTO_BACKUP_KEEP` | `7` | How many recent backups to retain |
+| `TLS_CERT` / `TLS_KEY` | _(off)_ | Serve built-in HTTPS from a PEM cert chain + private key |
+| `TRUST_PROXY` | `0` | Honor `X-Forwarded-Proto`/`-For` from a trusted TLS proxy |
+| `ALLOW_INSECURE` | `0` | Bypass the refuse-to-start guard for non-loopback plain HTTP (not recommended) |
+| `MULTIUSER` | `0` | Per-user accounts + separate vaults |
+| `REGISTRATION` | `closed` | Who may register (multi-user / E2E): `closed` / `invite` / `open` |
+| `E2E` | `0` | Zero-knowledge mode (the server never sees a key or plaintext) |
+| `E2E_STORAGE` | `disk` | Where E2E ciphertext lives: `disk` / `drive-server` / `drive-hybrid` |
+| `DRIVE_CLIENT_ID` / `DRIVE_CLIENT_SECRET` / `DRIVE_REDIRECT_URI` | _(off)_ | Google OAuth client for the Drive storage modes ([setup](docs/google-drive-setup.md)) |
+
+See [`docs/server-hosting.md`](docs/server-hosting.md) and
+[`docs/zero-knowledge-design.md`](docs/zero-knowledge-design.md) for the full
+hosting and zero-knowledge details.
 
 ---
 
