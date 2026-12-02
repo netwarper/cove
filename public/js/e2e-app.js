@@ -18,6 +18,69 @@
   var MAX_ATT = 5 * 1024 * 1024; // 5 MB per attachment
   var esc = function (s) { return String(s == null ? '' : s).replace(/[&<>"]/g, function (c) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]; }); };
 
+  // ---- styled dialogs (no native alert/confirm/prompt) ----
+  // open(opts) returns a Promise. opts:
+  //   { title, message, fields:[{name,label,type,placeholder,value,autocomplete}],
+  //     buttons:[{label,value,collect,primary,danger}], validate(values)->errString|null }
+  // A button with collect:true resolves to the field-values object (after validate);
+  // any other button resolves to its `value`. Esc → cancel button's value (else null);
+  // Enter → the primary button.
+  var dlg = (function () {
+    var keyHandler = null;
+    function open(opts) {
+      var layer = $('dlgLayer'), titleEl = $('dlgTitle'), msgEl = $('dlgMsg'), fieldsEl = $('dlgFields'), btnsEl = $('dlgBtns');
+      return new Promise(function (resolve) {
+        titleEl.textContent = opts.title || ''; titleEl.classList.toggle('hidden', !opts.title);
+        if (opts.message) { msgEl.textContent = opts.message; msgEl.classList.remove('hidden'); } else { msgEl.textContent = ''; msgEl.classList.add('hidden'); }
+        fieldsEl.innerHTML = ''; btnsEl.innerHTML = '';
+        var inputs = {};
+        (opts.fields || []).forEach(function (f, i) {
+          if (f.label) { var lb = document.createElement('label'); lb.textContent = f.label; lb.htmlFor = 'dlgf-' + i; fieldsEl.appendChild(lb); }
+          var inp = document.createElement('input'); inp.id = 'dlgf-' + i; inp.type = f.type || 'text';
+          if (f.placeholder) inp.placeholder = f.placeholder;
+          if (f.value != null) inp.value = f.value;
+          inp.autocapitalize = 'none'; inp.spellcheck = false;
+          if (f.autocomplete) inp.autocomplete = f.autocomplete;
+          fieldsEl.appendChild(inp); inputs[f.name] = inp;
+        });
+        var errEl = document.createElement('div'); errEl.className = 'dlg-err'; fieldsEl.appendChild(errEl);
+        function values() { var o = {}; Object.keys(inputs).forEach(function (k) { o[k] = inputs[k].value; }); return o; }
+        function done(val) { layer.classList.add('hidden'); if (keyHandler) { document.removeEventListener('keydown', keyHandler, true); keyHandler = null; } resolve(val); }
+        function submit(b) {
+          if (b.collect && opts.validate) { var msg = opts.validate(values()); if (msg) { errEl.textContent = msg; return; } }
+          done(b.collect ? values() : b.value);
+        }
+        (opts.buttons || []).forEach(function (b) {
+          var el = document.createElement('button'); el.textContent = b.label;
+          el.className = (b.primary ? 'primary' : '') + (b.danger ? ' danger' : '');
+          el.addEventListener('click', function () { submit(b); });
+          btnsEl.appendChild(el);
+        });
+        keyHandler = function (e) {
+          if (e.key === 'Escape') { e.preventDefault(); var c = (opts.buttons || []).filter(function (b) { return !b.primary; })[0]; done(c ? c.value : null); }
+          else if (e.key === 'Enter') { var p = (opts.buttons || []).filter(function (b) { return b.primary; })[0]; if (p) { e.preventDefault(); submit(p); } }
+        };
+        document.addEventListener('keydown', keyHandler, true);
+        layer.classList.remove('hidden');
+        var first = fieldsEl.querySelector('input');
+        var focusEl = first || btnsEl.querySelector('.primary') || btnsEl.querySelector('button');
+        setTimeout(function () { if (focusEl) focusEl.focus(); if (first && first.select) first.select(); }, 30);
+      });
+    }
+    return {
+      alert: function (message, title) { return open({ title: title, message: message, buttons: [{ label: 'OK', value: true, primary: true }] }); },
+      confirm: function (message, opts) {
+        opts = opts || {};
+        return open({ title: opts.title, message: message, buttons: [{ label: opts.cancelText || 'Cancel', value: false }, { label: opts.okText || 'OK', value: true, primary: true, danger: opts.danger }] }).then(function (v) { return v === true; });
+      },
+      prompt: function (message, opts) {
+        opts = opts || {};
+        return open({ title: opts.title, message: message, fields: [{ name: 'v', type: opts.inputType || 'text', placeholder: opts.placeholder, value: opts.default }], buttons: [{ label: opts.cancelText || 'Cancel', value: null }, { label: opts.okText || 'OK', collect: true, primary: true }] }).then(function (v) { return v == null ? null : v.v; });
+      },
+      form: open,
+    };
+  })();
+
   var state = { csrf: null, dek: null, username: null, index: null, indexVersion: 0, wsId: null, noteId: null, note: null, multiuser: true, registration: 'closed', initialized: false, registerMode: false, tasks: null, tasksVersion: 0, viewTasks: false, bodyCache: {}, storage: 'disk', drive: null };
   var saveTimer = null;
 
@@ -260,7 +323,7 @@
   }
   async function deleteNote() {
     if (!state.noteId) return;
-    if (!confirm('Delete this note? This cannot be undone.')) return;
+    if (!(await dlg.confirm('This permanently deletes the note and its attachments. This cannot be undone.', { title: 'Delete note', okText: 'Delete', danger: true }))) return;
     var id = state.noteId;
     // remove the note's attachment blobs too, so they aren't orphaned in storage
     var atts = (state.note && state.note.attachments) || [];
@@ -294,12 +357,12 @@
       var url = URL.createObjectURL(new Blob([await fetchAttBytes(att)], { type: att.type || 'application/octet-stream' }));
       var a = document.createElement('a'); a.href = url; a.download = att.name || 'attachment'; document.body.appendChild(a); a.click(); a.remove();
       setTimeout(function () { URL.revokeObjectURL(url); }, 1500);
-    } catch (e) { alert('Could not open attachment: ' + e.message); }
+    } catch (e) { await dlg.alert('Could not open attachment: ' + e.message, 'Attachment'); }
   }
   async function deleteAttachment(id) {
-    if (!confirm('Remove this attachment?')) return;
+    if (!(await dlg.confirm('Remove this attachment?', { title: 'Remove attachment', okText: 'Remove', danger: true }))) return;
     try { await delBlob('att-' + id); state.note.attachments = state.note.attachments.filter(function (a) { return a.id !== id; }); await saveNote(); renderAttachments(); }
-    catch (e) { alert('Could not remove the attachment: ' + e.message); }
+    catch (e) { await dlg.alert('Could not remove the attachment: ' + e.message, 'Attachment'); }
   }
   function renderAttachments() {
     var el = $('attList'); el.innerHTML = '';
@@ -323,7 +386,9 @@
   }
 
   async function addWorkspace() {
-    var name = prompt('New workspace name:'); if (!name) return;
+    var name = await dlg.prompt('Name for the new workspace:', { title: 'New workspace', placeholder: 'e.g. Project X', okText: 'Create' });
+    if (name == null) return;
+    name = name.trim(); if (!name) return;
     var id = name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') + '-' + Date.now().toString(36);
     await mutateIndex(function (ix) { ix.workspaces.push({ id: id, name: name }); });
     state.wsId = id; renderWorkspaces(); renderNotes(); clearEditor();
@@ -420,7 +485,7 @@
       var md = X.toMarkdown({ username: state.username, exportedAt: new Date().toISOString(), workspaces: state.index.workspaces, notes: notes, tasks: (state.tasks && state.tasks.items) || [] });
       var a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([md], { type: 'text/markdown' })); a.download = 'cove-export-' + T.todayStr() + '.md';
       document.body.appendChild(a); a.click(); a.remove(); setTimeout(function () { URL.revokeObjectURL(a.href); }, 1000);
-    } catch (e) { alert('Export failed: ' + e.message); }
+    } catch (e) { await dlg.alert('Export failed: ' + e.message, 'Export'); }
     finally { btn.textContent = prev; btn.disabled = false; }
   }
 
@@ -438,21 +503,35 @@
       var html = window.CoveE2EViewer.buildViewer({ cryptoSrc: cryptoSrc, data: { vault: vault, blobs: blobs }, username: state.username, generatedAt: new Date().toISOString() });
       var a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([html], { type: 'text/html' })); a.download = 'cove-offline-' + T.todayStr() + '.html';
       document.body.appendChild(a); a.click(); a.remove(); setTimeout(function () { URL.revokeObjectURL(a.href); }, 1500);
-    } catch (e) { alert('Offline copy failed: ' + e.message); }
+    } catch (e) { await dlg.alert('Offline copy failed: ' + e.message, 'Offline copy'); }
     finally { btn.textContent = prev; btn.disabled = false; }
   }
 
   async function changePassphrase() {
-    var cur = prompt('Current passphrase:'); if (cur == null) return;
-    var np = prompt('New passphrase (min 8 chars):'); if (!np) return;
-    if (np.length < 8) { alert('Too short.'); return; }
+    var vals = await dlg.form({
+      title: 'Change passphrase',
+      message: 'Enter your current passphrase and a new one (at least 8 characters).',
+      fields: [
+        { name: 'cur', label: 'Current passphrase', type: 'password', autocomplete: 'current-password' },
+        { name: 'np', label: 'New passphrase', type: 'password', autocomplete: 'new-password' },
+        { name: 'cf', label: 'Confirm new passphrase', type: 'password', autocomplete: 'new-password' },
+      ],
+      validate: function (v) {
+        if (!v.cur) return 'Enter your current passphrase.';
+        if (v.np.length < 8) return 'New passphrase must be at least 8 characters.';
+        if (v.np !== v.cf) return 'New passphrases do not match.';
+        return null;
+      },
+      buttons: [{ label: 'Cancel', value: null }, { label: 'Change passphrase', collect: true, primary: true }],
+    });
+    if (!vals) return;
     try {
       // We hold a session, so fetch the current descriptor directly (no prelogin).
       var v = must(await req('GET', '/api/e2e/vault')).vault;
-      var changed = await E2E.changePassphrase(v, cur, np);
+      var changed = await E2E.changePassphrase(v, vals.cur, vals.np); // throws if the current passphrase is wrong
       must(await req('POST', '/api/e2e/passphrase', { vault: changed.vault, authHash: changed.authHash }));
-      alert('Passphrase changed.');
-    } catch (e) { alert('Could not change passphrase: ' + e.message); }
+      await dlg.alert('Your passphrase has been changed.', 'Passphrase changed');
+    } catch (e) { await dlg.alert('Could not change passphrase: ' + e.message, 'Change passphrase'); }
   }
 
   // ---- wire up ----
@@ -476,7 +555,7 @@
     $('offlineBtn').addEventListener('click', downloadOffline);
     $('connectDriveBtn').addEventListener('click', async function () {
       try { var r = must(await req('GET', '/api/drive/authorize')); window.location.href = r.url; } // Google → /api/drive/callback → back here
-      catch (e) { alert('Could not start Google sign-in: ' + e.message); }
+      catch (e) { await dlg.alert('Could not start Google sign-in: ' + e.message, 'Google Drive'); }
     });
     $('attachBtn').addEventListener('click', function () { $('attFile').click(); });
     $('attFile').addEventListener('change', function (e) { var f = e.target.files && e.target.files[0]; if (f) handleAttach(f); e.target.value = ''; });
