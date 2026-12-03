@@ -127,6 +127,10 @@ single global vault), and only an admin can run the in-app software update.
 
 ## 3. Migrating a Google Drive (or Dropbox/Box) instance to a server
 
+> For *other* moves — into the zero-knowledge build, or between storage
+> backends — start at [`migration.md`](migration.md), the start-here guide that
+> links back here for this (the most common) path.
+
 If you've been running Cove locally with `DATA_DIR` pointed at a Google Drive
 folder, the encrypted vault already follows you between your own devices — but
 each device still needs Cove running to read it, and a phone browser can't.

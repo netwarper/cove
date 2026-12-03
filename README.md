@@ -297,9 +297,11 @@ bind to a non-loopback address over plain HTTP). Two ways to add TLS:
 - **Behind a reverse proxy** (Caddy/nginx, auto-certs): `TRUST_PROXY=1 COOKIE_SECURE=always` on loopback.
 
 A hardened `systemd` unit and a `.env.example` are in [`deploy/`](deploy/), and the
-full guide — reverse-proxy configs, firewalling, and migrating an existing
-Google-Drive-backed vault to a server — is in
-[`docs/server-hosting.md`](docs/server-hosting.md).
+full hosting guide — reverse-proxy configs and firewalling — is in
+[`docs/server-hosting.md`](docs/server-hosting.md). **Moving an existing vault**
+(local → server, into multi-user, into the zero-knowledge build, or between
+storage backends) has its own start-here guide:
+[`docs/migration.md`](docs/migration.md).
 
 **Multiple users** (`MULTIUSER=1`): each person gets their own username and a
 separately encrypted vault; the first account is the admin, and `REGISTRATION`
