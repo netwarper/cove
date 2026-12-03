@@ -65,31 +65,47 @@ or behind a reverse proxy are in **[`server-hosting.md` § 3](server-hosting.md)
 
 ## B. Classic → zero-knowledge (E2E)
 
-There is **no automatic converter yet** (this is the unbuilt "Phase 4" in
-[`zero-knowledge-design.md`](zero-knowledge-design.md)). The two builds encrypt
-differently — classic wraps a server-side data key; zero-knowledge derives the
-key in your browser and the server never sees it — so converting means decrypting
-everything and re-encrypting client-side, which no tool does today.
+There's no *in-place* conversion: the two builds encrypt differently — classic
+wraps a server-side data key; zero-knowledge derives the key in your browser and
+the server never sees it. So moving across means decrypting the old vault and
+re-encrypting into a **new** E2E vault with its own passphrase and recovery key.
 
-The reliable path is **export → re-enter**:
+A script does exactly that, offline: **`scripts/import-classic-to-e2e.js`**.
 
-1. **Export from the classic app.** Use *Export* on a workspace (ZIP) or the
-   "Export for LLM" Markdown export to get your notes out as plain files.
-2. **Stand up the zero-knowledge instance** (see
-   [`zero-knowledge-design.md`](zero-knowledge-design.md) /
-   [`google-drive-setup.md`](google-drive-setup.md) for storage options):
+1. **Stop both servers** (don't read a live, mid-write vault).
+2. **Run the importer**, pointing `--from` at the classic data folder and
+   `--base` at the E2E server's `DATA_DIR`. Pass the passphrases in the
+   environment (never on the command line — they'd show up in the process list);
+   leave them unset to be prompted instead:
+   ```sh
+   CLASSIC_PASSPHRASE='old passphrase' E2E_PASSPHRASE='new passphrase' \
+   node scripts/import-classic-to-e2e.js \
+     --from /path/to/classic-data --base /var/lib/cove-e2e --user me --admin
+   ```
+   It unlocks the classic vault, creates the E2E account under a **new**
+   passphrase, writes the notes as encrypted blobs, and prints a **recovery key
+   once** — save it; it's the only way back in if you forget the passphrase.
+3. **Start the E2E server** and sign in with the new passphrase:
    ```sh
    E2E=1 E2E_STORAGE=disk MULTIUSER=1 TLS_CERT=… TLS_KEY=… node server.js
    ```
-3. **Register a new account.** A zero-knowledge vault is independent of your old
-   one, so you'll get a **new passphrase and a new recovery key** — save the
-   recovery key when it's shown; it's the only way back in.
-4. **Recreate the notes** by pasting the exported Markdown into new notes.
 
-What carries over: the **note text**. What you'll re-add by hand: attachments,
-tasks/reminders, tags, and version history — those aren't in the Markdown export.
-If a one-shot importer would help here, it's a small, well-scoped tool to add —
-ask and it can be built.
+Notes:
+
+- **Disk storage only.** The target instance must use `E2E_STORAGE=disk`; the
+  Drive backends keep blobs in your Google Drive, which needs a live OAuth token
+  this offline tool doesn't have. (Already on Drive? Import to `disk` first, then
+  switch the instance to a Drive mode per [§ C](#c-moving-or-re-homing-a-zero-knowledge-instance).)
+- **What carries over:** every workspace, and each note's title + text (To-Do,
+  Ongoing Notes, Meeting Notes and Transcript, flattened to Markdown). The
+  classic vault is read **only** — the importer never writes to it.
+- **What doesn't:** attachments, the task list, tags as structured data, version
+  history and reminders — a zero-knowledge note is just `{ title, body }`. Export
+  those separately from the classic app (workspace ZIP) if you need them.
+- Re-running onto an existing account is refused unless you pass `--force`.
+
+Prefer to do it by hand instead? Export each workspace from the classic app and
+paste the Markdown into new notes in the E2E app — same result, more clicks.
 
 ---
 

@@ -250,9 +250,12 @@ the server-side conveniences that depend on reading your content are the price.
   OAuth, no server broker) — needs Google's token endpoint reachable from the
   browser (the GIS SDK, or accepting periodic re-consent); deferred as the one
   piece that can't be SDK-free + mock-verified here. Everything else is done.
-- **Phase 4 — migration + cleanup.** A tool that unlocks a server-side vault
-  with the passphrase and re-encrypts it into an E2E vault; retire or clearly
-  disable the features that can't survive; SRI/pinning for the delivered JS.
+- **Phase 4 — migration + cleanup.** The migration tool is **done**:
+  `scripts/import-classic-to-e2e.js` unlocks a classic (server-readable) vault
+  with its passphrase and re-encrypts its notes into a new E2E vault (disk
+  storage; see [`migration.md` § B](migration.md)). Still open: retiring or
+  clearly disabling the classic features that can't survive the move
+  (attachments, tasks, history), and SRI/pinning for the delivered JS.
 
 Phases 2–4 are each substantial. Recommended next step: Phase 2 behind the flag,
 so a zero-knowledge instance exists end-to-end for one vault before the
