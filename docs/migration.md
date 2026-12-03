@@ -148,15 +148,31 @@ These two store blobs the **same way** — identical filenames in the same Drive
 browser talks to Drive directly and the server only brokers a short-lived token.
 The app already opens the browser's CSP to Drive in hybrid mode.)
 
-### C3 — `disk` ↔ Drive (not a drop-in)
+### C3 — `disk` ↔ Drive (use the blob mover)
 
 Here the blobs change both location and naming (`<id>.json` on disk vs
-`cove-blob-<id>.json` in Drive), and Drive isn't a plain folder you can `cp` into,
-so there's **no copy and no mover tool yet.** Treat the destination as a fresh
-instance and use the **export → re-enter** path from [§ B](#b-classic--zero-knowledge-e2e)
-(step 1 uses the E2E app's own *Export* / *Offline copy* buttons). This is the
-natural spot for a small "re-upload my blobs to the other backend" utility — it
-can be built if you need it.
+`cove-blob-<id>.json` in Drive), so it isn't a folder copy — but the ciphertext
+format is identical, so **`scripts/move-e2e-blobs.js`** just shuttles the blobs
+between the two backends. It needs no passphrase and never sees plaintext (it
+moves opaque ciphertext only); your `zk-vault.json`, passphrase and recovery key
+are untouched.
+
+1. The account must already have **connected Google** (so its encrypted refresh
+   token is on disk). Set the same `DRIVE_CLIENT_ID` / `DRIVE_CLIENT_SECRET` /
+   `DRIVE_REDIRECT_URI` the server uses.
+2. **Stop the server**, then copy the blobs (non-destructive by default):
+   ```sh
+   node scripts/move-e2e-blobs.js --base /var/lib/cove-e2e --user me \
+     --from disk --to drive          # or: --from drive --to disk
+   ```
+   Add `--dry-run` to preview, and `--delete-source` to clear the old backend
+   **after** you've confirmed the move.
+3. Restart with the destination's `E2E_STORAGE` (`disk`, or `drive-server` /
+   `drive-hybrid`). Sign in — same passphrase, same notes.
+
+(Can't connect Google for the `disk → drive` direction without a running
+instance first? Start the instance in a Drive mode so the account connects once,
+then run the mover to seed its blobs.)
 
 ---
 

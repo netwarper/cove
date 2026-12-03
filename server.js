@@ -34,6 +34,7 @@ const update = require('./lib/update');
 const zkvault = require('./lib/zkvault');
 const blobstore = require('./lib/blobstore');
 const drive = require('./lib/drive');
+const esec = require('./lib/e2e-secret');
 const { Store } = store;
 
 // Where data lives. An explicit DATA_DIR env var always wins; otherwise a
@@ -834,16 +835,7 @@ if (TLS_ENABLED) {
 // ---- zero-knowledge (E2E) mode -----------------------------------------
 // A stable per-instance secret, so prelogin can return an indistinguishable
 // fake KDF salt for unknown usernames (no account enumeration).
-let E2E_SECRET = null;
-function e2eSecret() {
-  if (E2E_SECRET) return E2E_SECRET;
-  const p = path.join(DATA_DIR, 'e2e-secret');
-  try { E2E_SECRET = fs.readFileSync(p); } catch (_e) {
-    E2E_SECRET = crypto.randomBytes(32);
-    try { fs.mkdirSync(DATA_DIR, { recursive: true }); fs.writeFileSync(p, E2E_SECRET, { mode: 0o600 }); } catch (_e2) { /* best effort */ }
-  }
-  return E2E_SECRET;
-}
+function e2eSecret() { return esec.loadSecret(DATA_DIR); }
 function fakeKdf(username) {
   const mac = crypto.createHmac('sha256', e2eSecret()).update('prelogin:' + users.normUser(username)).digest();
   return { alg: 'PBKDF2-SHA256', iters: 600000, salt: mac.slice(0, 16).toString('base64') };
@@ -857,21 +849,8 @@ function e2eTarget(username) {
 // secret (so a copied data dir doesn't hand it over as plaintext — note the
 // secret also lives on disk, so this is defense-in-depth, not a vault). The
 // token still only reaches ciphertext blobs; it can't decrypt any note.
-function saveUserRefreshToken(dir, rt) {
-  const iv = crypto.randomBytes(12);
-  const cph = crypto.createCipheriv('aes-256-gcm', e2eSecret(), iv);
-  const ct = Buffer.concat([cph.update(String(rt), 'utf8'), cph.final()]);
-  fs.mkdirSync(dir, { recursive: true });
-  fs.writeFileSync(path.join(dir, 'drive-token.enc'), Buffer.concat([iv, cph.getAuthTag(), ct]).toString('base64'), { mode: 0o600 });
-}
-function readUserRefreshToken(dir) {
-  try {
-    const raw = Buffer.from(fs.readFileSync(path.join(dir, 'drive-token.enc'), 'utf8'), 'base64');
-    const dec = crypto.createDecipheriv('aes-256-gcm', e2eSecret(), raw.subarray(0, 12));
-    dec.setAuthTag(raw.subarray(12, 28));
-    return Buffer.concat([dec.update(raw.subarray(28)), dec.final()]).toString('utf8');
-  } catch (_e) { return null; }
-}
+function saveUserRefreshToken(dir, rt) { return esec.saveRefreshToken(DATA_DIR, dir, rt); }
+function readUserRefreshToken(dir) { return esec.readRefreshToken(DATA_DIR, dir); }
 function blobCtx(session) {
   return { driveOpts: driveOpts(), getRefreshToken: () => readUserRefreshToken(session.dir), tokenCache: driveTokenCache };
 }
