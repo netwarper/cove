@@ -153,10 +153,14 @@ Properties:
 - **In transit:** TLS (already required; server refuses non-loopback plaintext).
 - **Malicious/served JS (the standing E2E caveat):** the server delivers the
   client code, so a hostile server could serve bad JS that exfiltrates the key.
-  Mitigation — **Subresource Integrity + version pinning** of the delivered JS —
-  is tracked in [`zero-knowledge-design.md`](zero-knowledge-design.md) Phase 4
-  and should ship alongside this for a real corporate deployment. Stated plainly
-  because it's the honest limit of browser-delivered E2E.
+  Note that **same-origin SRI does not help** here: a server that can alter the
+  scripts can alter their integrity hashes in the HTML too. The honest controls
+  are (a) **out-of-band verification** — `scripts/client-fingerprint.js` prints
+  SHA-384 hashes of every delivered client file; record them from a trusted build
+  and compare what a browser is actually served — and (b) for the strongest
+  posture, shipping the client as a **packaged app / browser extension** so the
+  code isn't server-delivered at all. This is the honest limit of browser-
+  delivered E2E; stated plainly for corporate review.
 
 ## Phasing (each phase: mock-tested in Node + verified in a real browser)
 - **A — Offline read. ✅ Done.** IndexedDB blob cache (`e2e-cache.js`), read path
@@ -172,8 +176,13 @@ Properties:
   Verified end-to-end against a CDP virtual authenticator (enroll → unlock with no
   passphrase → note decrypts); the real Face ID / Touch ID tap is confirmed on a
   device. **Still open:** a PIN fallback, a cache TTL, and wipe-after-N-failures.
-- **E — Hardening (next).** Attachments offline (budgeted), iOS storage-eviction
-  handling, and SRI/version-pinning of the delivered client (with Phase 4 above).
+- **E — Hardening. ✅ Mostly done.** Device slot TTL (14 days) + wipe after 5
+  failed unlocks; attachments cached offline under a size budget (essentials
+  always cached); `navigator.storage.persist()` requested to resist eviction;
+  and out-of-band client verification via `scripts/client-fingerprint.js` (same-
+  origin SRI is not a real control here — see the threat model). **Still open:**
+  a PIN fallback for devices without biometrics, and shipping the client as a
+  packaged app/extension for the strongest anti-tamper posture.
 
 ## How this reconciles with the in-progress hosting migration
 The migration target **changes**: not classic→hosted-classic, but **classic→E2E**

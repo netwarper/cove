@@ -144,6 +144,42 @@ function fakeBackend() {
     await C.clearDeviceSlot(dkv);
     t.eq(await C.loadDeviceSlot(dkv), null, 'device slot cleared');
 
+    // TTL: an old slot is not returned (and is wiped) → passphrase required
+    await C.saveDeviceSlot(dkv, { credentialId: 'c', slot: { iv: 'a', ct: 'b' } });
+    t.ok(await C.loadDeviceSlot(dkv), 'fresh device slot loads');
+    t.eq(await C.loadDeviceSlot(dkv, -1), null, 'expired device slot (past TTL) is not returned');
+    t.eq(await C.loadDeviceSlot(dkv), null, 'and the expired slot was wiped');
+
+    // wipe-after-N-failures
+    await C.saveDeviceSlot(dkv, { credentialId: 'c', slot: { iv: 'a', ct: 'b' } });
+    let r1 = await C.recordDeviceFailure(dkv, 3);
+    t.ok(!r1.wiped && r1.remaining === 2, 'first failure leaves 2 attempts');
+    await C.recordDeviceFailure(dkv, 3);
+    const r3 = await C.recordDeviceFailure(dkv, 3);
+    t.ok(r3.wiped, 'the device slot is wiped after the failure cap');
+    t.eq(await C.loadDeviceSlot(dkv), null, 'wiped slot is gone — passphrase now required');
+    // a success resets the failure count
+    await C.saveDeviceSlot(dkv, { credentialId: 'c', slot: { iv: 'a', ct: 'b' } });
+    await C.recordDeviceFailure(dkv, 3);
+    await C.recordDeviceSuccess(dkv);
+    const after = await C.loadDeviceSlot(dkv);
+    t.eq(after.fails, 0, 'a successful unlock resets the failure count');
+
+    // attachment caching budget: essentials always cached, big attachments skipped
+    const abe = fakeBackend();
+    abe._seed('index', { iv: 'i', ct: 'I' });
+    abe._seed('note-1', { iv: 'n', ct: 'N' });
+    abe._seed('att-small', { iv: 's', ct: 'x'.repeat(10) });
+    abe._seed('att-big', { iv: 'b', ct: 'y'.repeat(500) });
+    const abkv = C.memKV();
+    const abstore = C.makeCachingStore({ backend: abe, kv: abkv, online: () => true, attachmentBudget: 50 });
+    const wa = await abstore.warm();
+    t.ok(wa.skipped >= 1, 'warm skipped an over-budget attachment');
+    t.ok(await abkv.get('b:index'), 'index cached despite the attachment budget');
+    t.ok(await abkv.get('b:note-1'), 'note cached despite the attachment budget');
+    t.ok(await abkv.get('b:att-small'), 'the small attachment fit in the budget');
+    t.eq(await abkv.get('b:att-big'), undefined, 'the big attachment was skipped (over budget)');
+
     // --- openKV falls back to memory when IndexedDB is absent (Node) ---
     const kv2 = C.openKV('x');
     await kv2.set('k', { ok: 1 });

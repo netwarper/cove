@@ -85,6 +85,7 @@
     var backend = opts.backend;
     var kv = opts.kv;
     var online = opts.online || function () { return true; };
+    var attBudget = opts.attachmentBudget != null ? opts.attachmentBudget : (25 * 1024 * 1024); // cap attachment ciphertext cached offline
     function bkey(id) { return BP + id; }
     function cacheSet(id, b) { return kv.set(bkey(id), { iv: b.iv, ct: b.ct, version: b.version || 0 }); }
     // ---- outbox (offline writes, phase B) ----
@@ -175,15 +176,21 @@
         // edit (or a brand-new offline note not yet on the server) would be lost.
         var ob = await obGet(); var pendingId = {}; ob.forEach(function (e) { pendingId[e.id] = true; });
         var m = await backend.manifest();
-        var want = {}; var cached = 0;
+        var want = {}; var cached = 0; var attBytes = 0; var skipped = 0;
         for (var i = 0; i < m.length; i++) {
           var id = m[i].id; want[id] = true;
           if (pendingId[id]) continue;
+          var isAtt = id.indexOf('att-') === 0;
           var have = await kv.get(bkey(id));
           if (!have || have.version !== m[i].version) {
             var b = await backend.get(id);
-            if (b) { await cacheSet(id, b); cached++; }
-          }
+            if (b) {
+              // Attachments are budgeted so a big vault can't blow the device
+              // quota; essential blobs (index/notes/tasks) are always cached.
+              if (isAtt) { var sz = (b.ct ? b.ct.length : 0); if (attBytes + sz > attBudget) { skipped++; continue; } attBytes += sz; }
+              await cacheSet(id, b); cached++;
+            }
+          } else if (isAtt) { attBytes += (have.ct ? have.ct.length : 0); }
         }
         var pruned = 0; var ks = await kv.keys();
         for (var j = 0; j < ks.length; j++) {
@@ -192,7 +199,7 @@
           var bid = k.slice(BP.length);
           if (!want[bid] && !pendingId[bid]) { await kv.del(k); pruned++; }
         }
-        return { cached: cached, pruned: pruned };
+        return { cached: cached, pruned: pruned, skipped: skipped };
       },
     };
     return store;
@@ -202,16 +209,37 @@
   function saveVault(kv, vault) { return kv.set(VKEY, vault); }
   function loadVault(kv) { return kv.get(VKEY).then(function (v) { return v || null; }); }
 
-  // ---- device slot (phase D): the biometric/PIN-wrapped unlock slot, stored
+  // ---- device slot (phase D/E): the biometric/PIN-wrapped unlock slot, stored
   // ONLY on this device (never on the server). rec = { credentialId, slot:{iv,ct} }.
+  // Hardened with a TTL (re-auth with the passphrase after a while) and a
+  // wipe-after-N-failed-unlocks guard.
   var DKEY = '__device__';
-  function saveDeviceSlot(kv, rec) { return kv.set(DKEY, rec); }
-  function loadDeviceSlot(kv) { return kv.get(DKEY).then(function (v) { return v || null; }); }
+  var DEVICE_TTL_MS = 14 * 24 * 60 * 60 * 1000; // 14 days
+  var DEVICE_MAX_FAILS = 5;
+  function saveDeviceSlot(kv, rec) { return kv.set(DKEY, Object.assign({ createdAt: Date.now(), fails: 0 }, rec)); }
+  function loadDeviceSlot(kv, maxAgeMs) {
+    return kv.get(DKEY).then(function (v) {
+      if (!v) return null;
+      if (v.createdAt && (Date.now() - v.createdAt) > (maxAgeMs || DEVICE_TTL_MS)) { kv.del(DKEY); return null; } // expired → passphrase
+      return v;
+    });
+  }
   function clearDeviceSlot(kv) { return kv.del(DKEY); }
+  // A failed biometric/PIN unlock: count it; wipe the slot after too many
+  // (then the passphrase is required). Returns { wiped, remaining }.
+  async function recordDeviceFailure(kv, maxFails) {
+    var v = await kv.get(DKEY); if (!v) return { wiped: true, remaining: 0 };
+    v.fails = (v.fails || 0) + 1;
+    var cap = maxFails || DEVICE_MAX_FAILS;
+    if (v.fails >= cap) { await kv.del(DKEY); return { wiped: true, remaining: 0 }; }
+    await kv.set(DKEY, v); return { wiped: false, remaining: cap - v.fails };
+  }
+  async function recordDeviceSuccess(kv) { var v = await kv.get(DKEY); if (v && v.fails) { v.fails = 0; await kv.set(DKEY, v); } }
 
   return {
     memKV: memKV, idbKV: idbKV, openKV: openKV, makeCachingStore: makeCachingStore,
     saveVault: saveVault, loadVault: loadVault,
     saveDeviceSlot: saveDeviceSlot, loadDeviceSlot: loadDeviceSlot, clearDeviceSlot: clearDeviceSlot,
+    recordDeviceFailure: recordDeviceFailure, recordDeviceSuccess: recordDeviceSuccess,
   };
 });

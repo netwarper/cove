@@ -305,7 +305,7 @@
     if (!state.cstore) initCache(state.username);
     await loadIndex();
     await loadTasks();
-    renderWorkspaces(); renderNotes(); clearEditor(); updateBadge(); updateNetUI(); updateBioEnroll();
+    renderWorkspaces(); renderNotes(); clearEditor(); updateBadge(); updateNetUI(); updateBioEnroll(); requestPersistence();
     // Push anything queued from a prior offline session, then warm the cache so
     // everything is readable offline later (syncOutbox does both).
     if (state.online) syncOutbox();
@@ -317,8 +317,11 @@
     $('whoami').textContent = state.username;
     await loadIndex();
     await loadTasks();
-    renderWorkspaces(); renderNotes(); clearEditor(); updateBadge(); updateNetUI(); updateBioEnroll();
+    renderWorkspaces(); renderNotes(); clearEditor(); updateBadge(); updateNetUI(); updateBioEnroll(); requestPersistence();
   }
+  // Ask the browser to keep our storage (the offline cache + device slot) from
+  // being evicted — notably Safari, which clears PWA storage after ~7 idle days.
+  function requestPersistence() { try { if (navigator.storage && navigator.storage.persist) navigator.storage.persist(); } catch (_e) { /* best effort */ } }
   // Show the "Enable Face ID" action when the platform + policy allow it.
   function updateBioEnroll() {
     var can = !!(WebAuthn && WebAuthn.supported()) && state.deviceUnlock !== false && !!state.kv;
@@ -345,16 +348,26 @@
     var username = $('username').value.trim();
     if (!username) { $('authErr').textContent = 'Enter your username first.'; return; }
     if (!(WebAuthn && WebAuthn.supported())) { $('authErr').textContent = 'Biometric unlock isn’t available here.'; return; }
+    initCache(username);
+    var rec = await Cache.loadDeviceSlot(state.kv); // null if none, or expired past the TTL
+    if (!rec) { $('authErr').textContent = 'No active biometric unlock for “' + username + '” on this device — use your passphrase.'; return; }
+    // The authenticator step (may be cancelled/unsupported) does NOT count as a
+    // failed unlock — only a wrong-secret unwrap does, toward the wipe guard.
+    var auth;
+    try { auth = await WebAuthn.authenticate(rec.credentialId); }
+    catch (e) { $('authErr').textContent = 'Biometric unlock cancelled or unavailable: ' + e.message; return; }
     try {
-      initCache(username);
-      var rec = await Cache.loadDeviceSlot(state.kv);
-      if (!rec) { $('authErr').textContent = 'No biometric unlock is set up for “' + username + '” on this device — use your passphrase.'; return; }
-      var auth = await WebAuthn.authenticate(rec.credentialId);
       var opened = await E2E.openDeviceSlot(rec.slot, auth.prfSecret); // { dek, authHash }
+      await Cache.recordDeviceSuccess(state.kv);
       state.username = username; state.dek = opened.dek; state.authHash = opened.authHash;
       if (state.online) { await ensureSession(); await enterApp(); }
       else { await enterAppOffline(); }
-    } catch (e) { $('authErr').textContent = 'Biometric unlock failed: ' + e.message; }
+    } catch (e) {
+      var r = await Cache.recordDeviceFailure(state.kv);
+      $('authErr').textContent = r.wiped
+        ? 'Too many failed attempts — biometric unlock was removed on this device. Use your passphrase.'
+        : ('Biometric unlock failed (' + r.remaining + ' left): ' + e.message);
+    }
   }
   // Connectivity badge. Nothing is disabled offline — edits queue locally and
   // sync on reconnect. Shows "Offline · N pending", "Syncing…", or "N pending".
