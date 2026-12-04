@@ -103,6 +103,38 @@ function fakeBackend() {
     const v = await C.loadVault(vkv);
     t.ok(v && v.slots && v.slots.pass, 'vault descriptor round-trips through the cache');
 
+    // --- outbox: offline writes queue + cache locally (phase B) ---
+    const obe = fakeBackend(); obe._seed('index', { iv: 'i', ct: 'I' });
+    const obkv = C.memKV(); let obOnline = true;
+    const os = C.makeCachingStore({ backend: obe, kv: obkv, online: () => obOnline });
+    await os.warm();
+    obOnline = false;
+    const pr = await os.put('note-x', { iv: 'nx', ct: 'NX' });        // create offline
+    t.ok(pr.queued, 'offline put reports queued');
+    t.eq((await os.get('note-x')).ct, 'NX', 'offline-created blob is readable from the cache');
+    t.eq(await os.queued(), 1, 'one op queued');
+    await os.put('note-x', { iv: 'nx2', ct: 'NX2' });                 // edit again offline
+    t.eq(await os.queued(), 1, 'repeated edits of one blob coalesce to a single queued op');
+    const q = await os.pending();
+    t.eq(q[0].blob.ct, 'NX2', 'the queued op holds the latest ciphertext');
+    await os.put('index', { iv: 'i2', ct: 'I2' }, 1);                 // offline edit of index
+    t.eq(await os.queued(), 2, 'a second blob adds a second op');
+
+    // warm() while online must not clobber/prune pending offline work
+    obOnline = true;
+    await os.warm();
+    t.eq((await os.get('note-x')).ct, 'NX2', 'warm kept the pending offline note (not pruned)');
+    obOnline = false;
+
+    // dequeue + offline delete supersedes a pending put
+    const seq0 = (await os.pending())[0].seq;
+    await os.dequeue(seq0);
+    t.eq(await os.queued(), 1, 'dequeue removes an op');
+    await os.del('index');
+    const q2 = await os.pending();
+    t.ok(q2.every((e) => !(e.op === 'put' && e.id === 'index')) && q2.some((e) => e.op === 'del' && e.id === 'index'), 'offline delete supersedes a pending put for the same id');
+    t.eq(await os.get('index'), null, 'deleted-offline blob is gone from the cache');
+
     // --- openKV falls back to memory when IndexedDB is absent (Node) ---
     const kv2 = C.openKV('x');
     await kv2.set('k', { ok: 1 });

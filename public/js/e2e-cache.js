@@ -22,6 +22,7 @@
 })(typeof self !== 'undefined' ? self : this, function () {
   var BP = 'b:';     // blob-id key prefix in the KV
   var VKEY = '__vault__';
+  var OBKEY = '__outbox__'; // durable queue of offline writes (phase B)
 
   // ---- key-value drivers ----
   // In-memory KV (tests, and a graceful fallback when IndexedDB is unavailable
@@ -86,6 +87,30 @@
     var online = opts.online || function () { return true; };
     function bkey(id) { return BP + id; }
     function cacheSet(id, b) { return kv.set(bkey(id), { iv: b.iv, ct: b.ct, version: b.version || 0 }); }
+    // ---- outbox (offline writes, phase B) ----
+    function obGet() { return kv.get(OBKEY).then(function (a) { return Array.isArray(a) ? a : []; }); }
+    function obSet(a) { return kv.set(OBKEY, a); }
+    function nextSeq(a) { var m = 0; for (var i = 0; i < a.length; i++) if (a[i].seq > m) m = a[i].seq; return m + 1; }
+    // Write locally + queue a put. Coalesces repeated edits of the same blob so
+    // the queue holds one pending put per id (keeping the first baseVersion, so
+    // conflict detection still compares against the last version we synced).
+    async function enqueuePut(id, blob, ifVersion) {
+      var cur = await kv.get(bkey(id)); var curV = cur ? (cur.version || 0) : 0;
+      await cacheSet(id, { iv: blob.iv, ct: blob.ct, version: curV }); // reflect locally; real version assigned on sync
+      var ob = await obGet(); var found = false;
+      for (var i = 0; i < ob.length; i++) { if (ob[i].op === 'put' && ob[i].id === id) { ob[i].blob = { iv: blob.iv, ct: blob.ct }; ob[i].ts = Date.now(); found = true; break; } }
+      if (!found) ob.push({ seq: nextSeq(ob), op: 'put', id: id, blob: { iv: blob.iv, ct: blob.ct }, baseVersion: (ifVersion != null ? ifVersion : curV), ts: Date.now() });
+      await obSet(ob);
+      return { id: id, version: curV, queued: true };
+    }
+    async function enqueueDel(id) {
+      var cur = await kv.get(bkey(id)); var curV = cur ? (cur.version || 0) : 0;
+      await kv.del(bkey(id));
+      var ob = (await obGet()).filter(function (e) { return e.id !== id; }); // supersede any pending put
+      ob.push({ seq: nextSeq(ob), op: 'del', id: id, baseVersion: curV, ts: Date.now() });
+      await obSet(ob);
+      return { id: id, queued: true };
+    }
 
     var store = {
       async get(id) {
@@ -93,26 +118,43 @@
           try {
             var b = await backend.get(id);
             if (b) { await cacheSet(id, b); return b; }
-            await kv.del(bkey(id)); // gone upstream → drop the stale cache copy
+            // Backend has no such blob. If we have a pending offline put for it
+            // (e.g. a note created offline, not yet synced), the cache copy is
+            // authoritative — keep it. Otherwise it's gone upstream; evict.
+            var ob = await obGet();
+            if (ob.some(function (e) { return e.id === id && e.op === 'put'; })) { var p = await kv.get(bkey(id)); return p || null; }
+            await kv.del(bkey(id));
             return null;
           } catch (_e) { /* network fell over → serve from cache */ }
         }
         var c = await kv.get(bkey(id));
         return c || null;
       },
-      // Phase A keeps writes online (Phase B adds the offline outbox). The write
-      // goes to the backend; on success the cache is updated to the new version.
+      // Online: write through to the backend. Offline (or a network failure):
+      // write to the cache and queue the op in the outbox for later sync.
       async put(id, blob, ifVersion) {
-        var r = await backend.put(id, blob, ifVersion); // throws (e.g. 409) → cache untouched
-        var ver = r && (r.version != null ? r.version : undefined);
-        if (ver != null) await cacheSet(id, { iv: blob.iv, ct: blob.ct, version: ver });
-        return r;
+        if (online()) {
+          try {
+            var r = await backend.put(id, blob, ifVersion);
+            await cacheSet(id, { iv: blob.iv, ct: blob.ct, version: r.version });
+            return r;
+          } catch (e) {
+            if (e && e.status) throw e; // real HTTP error (incl. 409) → caller decides
+            // else a network failure despite online() → fall through to enqueue
+          }
+        }
+        return enqueuePut(id, blob, ifVersion);
       },
       async del(id) {
-        var r = await backend.del(id);
-        await kv.del(bkey(id));
-        return r;
+        if (online()) {
+          try { var r = await backend.del(id); await kv.del(bkey(id)); return r; }
+          catch (e) { if (e && e.status) throw e; }
+        }
+        return enqueueDel(id);
       },
+      pending: function () { return obGet(); },
+      dequeue: function (seq) { return obGet().then(function (ob) { return obSet(ob.filter(function (e) { return e.seq !== seq; })); }); },
+      queued: function () { return obGet().then(function (ob) { return ob.length; }); },
       async manifest() {
         if (online()) { try { return await backend.manifest(); } catch (_e) { /* fall through */ } }
         var ks = await kv.keys();
@@ -129,10 +171,14 @@
       // local copies that no longer exist upstream. Returns { cached, pruned }.
       async warm() {
         if (!online()) return { cached: 0, pruned: 0 };
+        // Never overwrite or prune a blob that has a pending offline edit — that
+        // edit (or a brand-new offline note not yet on the server) would be lost.
+        var ob = await obGet(); var pendingId = {}; ob.forEach(function (e) { pendingId[e.id] = true; });
         var m = await backend.manifest();
         var want = {}; var cached = 0;
         for (var i = 0; i < m.length; i++) {
           var id = m[i].id; want[id] = true;
+          if (pendingId[id]) continue;
           var have = await kv.get(bkey(id));
           if (!have || have.version !== m[i].version) {
             var b = await backend.get(id);
@@ -142,7 +188,9 @@
         var pruned = 0; var ks = await kv.keys();
         for (var j = 0; j < ks.length; j++) {
           var k = String(ks[j]);
-          if (k.indexOf(BP) === 0 && !want[k.slice(BP.length)]) { await kv.del(k); pruned++; }
+          if (k.indexOf(BP) !== 0) continue;
+          var bid = k.slice(BP.length);
+          if (!want[bid] && !pendingId[bid]) { await kv.del(k); pruned++; }
         }
         return { cached: cached, pruned: pruned };
       },
