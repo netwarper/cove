@@ -135,6 +135,15 @@ function fakeBackend() {
     t.ok(q2.every((e) => !(e.op === 'put' && e.id === 'index')) && q2.some((e) => e.op === 'del' && e.id === 'index'), 'offline delete supersedes a pending put for the same id');
     t.eq(await os.get('index'), null, 'deleted-offline blob is gone from the cache');
 
+    // --- device slot storage (phase D) ---
+    const dkv = C.memKV();
+    t.eq(await C.loadDeviceSlot(dkv), null, 'no device slot initially');
+    await C.saveDeviceSlot(dkv, { credentialId: 'cred1', slot: { iv: 'IV', ct: 'CT' } });
+    const ds = await C.loadDeviceSlot(dkv);
+    t.ok(ds && ds.credentialId === 'cred1' && ds.slot.ct === 'CT', 'device slot round-trips');
+    await C.clearDeviceSlot(dkv);
+    t.eq(await C.loadDeviceSlot(dkv), null, 'device slot cleared');
+
     // --- openKV falls back to memory when IndexedDB is absent (Node) ---
     const kv2 = C.openKV('x');
     await kv2.set('k', { ok: 1 });

@@ -202,5 +202,16 @@
   function saveVault(kv, vault) { return kv.set(VKEY, vault); }
   function loadVault(kv) { return kv.get(VKEY).then(function (v) { return v || null; }); }
 
-  return { memKV: memKV, idbKV: idbKV, openKV: openKV, makeCachingStore: makeCachingStore, saveVault: saveVault, loadVault: loadVault };
+  // ---- device slot (phase D): the biometric/PIN-wrapped unlock slot, stored
+  // ONLY on this device (never on the server). rec = { credentialId, slot:{iv,ct} }.
+  var DKEY = '__device__';
+  function saveDeviceSlot(kv, rec) { return kv.set(DKEY, rec); }
+  function loadDeviceSlot(kv) { return kv.get(DKEY).then(function (v) { return v || null; }); }
+  function clearDeviceSlot(kv) { return kv.del(DKEY); }
+
+  return {
+    memKV: memKV, idbKV: idbKV, openKV: openKV, makeCachingStore: makeCachingStore,
+    saveVault: saveVault, loadVault: loadVault,
+    saveDeviceSlot: saveDeviceSlot, loadDeviceSlot: loadDeviceSlot, clearDeviceSlot: clearDeviceSlot,
+  };
 });

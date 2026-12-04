@@ -99,5 +99,19 @@ const t = harness('e2e-crypto');
   const rb = new Uint8Array([0, 1, 2, 250, 251, 255, 128, 64, 32, 16]);
   t.eq(E2E._toB64(E2E._fromRecoveryString(E2E._toRecoveryString(rb))), E2E._toB64(rb), 'recovery string encodes/decodes losslessly');
 
+  // --- device slot: passphrase-free offline unlock (phase D) ---
+  const deviceSecret = E2E._toB64(new Uint8Array(32).map((_, i) => (i * 7 + 3) & 255));
+  const devSlot = await E2E.createDeviceSlot(made.vault, PASS, deviceSecret);
+  t.ok(devSlot && devSlot.iv && devSlot.ct, 'createDeviceSlot returns an opaque {iv,ct} slot');
+  const devOpened = await E2E.openDeviceSlot(devSlot, deviceSecret);
+  t.ok(!!(await E2E.decryptJSON(devOpened.dek, blob)), 'the device slot unlocks the SAME DEK (decrypts vault data)');
+  t.eq(devOpened.authHash, made.authHash, 'the device slot also recovers the login credential (authHash)');
+  let wrongSecret = false;
+  try { await E2E.openDeviceSlot(devSlot, E2E._toB64(new Uint8Array(32))); } catch (_e) { wrongSecret = true; }
+  t.ok(wrongSecret, 'a wrong device secret cannot open the slot');
+  let wrongEnroll = false;
+  try { await E2E.createDeviceSlot(made.vault, 'not the passphrase', deviceSecret); } catch (_e) { wrongEnroll = true; }
+  t.ok(wrongEnroll, 'enrolling a device slot requires the correct passphrase');
+
   return t.done();
 })().catch((e) => { t.ok(false, 'unexpected exception: ' + e.stack); t.done(); });

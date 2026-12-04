@@ -219,10 +219,37 @@
     return { vault: next, authHash };
   }
 
+  // ---- device slot: passphrase-free offline unlock (phase D) ----
+  // A device-held secret (e.g. a WebAuthn PRF output / Face ID, or a PIN) wraps
+  // the DEK *and* the server login credential (authHash) into an opaque slot the
+  // app stores locally on that one device. The raw key is never stored; only the
+  // biometric/PIN can unwrap it. Creating a slot needs the passphrase (to read
+  // the DEK), so enrollment re-verifies identity. Keeping authHash here lets a
+  // biometric-only unlock still re-establish a server session to sync.
+  async function createDeviceSlot(vault, passphrase, deviceSecretB64) {
+    const salt = fromB64(vault.kdf.salt);
+    const master = await deriveMasterBits(passphrase, salt, vault.kdf.iters || PBKDF2_ITERS);
+    const split = await splitMaster(master);
+    let dekRaw;
+    try { dekRaw = await decryptBytes(split.encKey, vault.slots.pass); }
+    catch (_e) { throw new Error('incorrect passphrase'); }
+    const devKey = await aesKey(await hkdf(fromB64(deviceSecretB64), 'cove/device/v1', 32));
+    const payload = utf8(JSON.stringify({ dek: toB64(dekRaw), authHash: split.authHash }));
+    return await encryptBytes(devKey, payload); // {iv,ct} — store locally (never on the server)
+  }
+  async function openDeviceSlot(slot, deviceSecretB64) {
+    const devKey = await aesKey(await hkdf(fromB64(deviceSecretB64), 'cove/device/v1', 32));
+    let bytes;
+    try { bytes = await decryptBytes(devKey, slot); }
+    catch (_e) { throw new Error('device unlock failed'); }
+    const obj = JSON.parse(new TextDecoder().decode(bytes));
+    return { dek: await aesKey(fromB64(obj.dek)), authHash: obj.authHash };
+  }
+
   return {
     VERSION, PBKDF2_ITERS,
     createVault, unlock, unlockWithRecovery, changePassphrase, deriveAuthHash,
-    deriveRecoveryAuth, recoverAndRewrap,
+    deriveRecoveryAuth, recoverAndRewrap, createDeviceSlot, openDeviceSlot,
     encryptJSON, decryptJSON, encryptBytes, decryptBytes,
     // low-level helpers exposed for tests / callers
     _toB64: toB64, _fromB64: fromB64, _toRecoveryString: toRecoveryString, _fromRecoveryString: fromRecoveryString,
