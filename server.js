@@ -88,6 +88,8 @@ const REGISTRATION = (() => { const r = (process.env.REGISTRATION || 'closed').t
 // stay the default. E2E_STORAGE selects the blob backend (disk now; Drive next).
 const E2E = /^(1|true|on|yes)$/i.test(process.env.E2E || '');
 const E2E_STORAGE = (process.env.E2E_STORAGE || 'disk').toLowerCase();
+// Biometric/PIN device-slot offline unlock (phase D). On unless DEVICE_UNLOCK=off.
+const DEVICE_UNLOCK = !/^(0|false|off|no)$/i.test(process.env.DEVICE_UNLOCK || '');
 // Google Drive OAuth config for E2E_STORAGE=drive-server (see
 // docs/google-drive-setup.md). Blobs are stored as ciphertext files in the
 // user's own Drive appDataFolder; the server never gets a key.
@@ -873,6 +875,9 @@ async function handleE2E(req, res, pathname, query) {
       authenticated: !!s, csrf: s ? s.csrf : null,
       user: s ? { username: s.username, admin: !!s.admin } : null,
       storage: E2E_STORAGE,
+      // Biometric/PIN device-slot unlock (phase D). On by default; set
+      // DEVICE_UNLOCK=off for the strictest deployments (passphrase every time).
+      deviceUnlock: DEVICE_UNLOCK,
       // In drive-hybrid the browser talks to Drive directly; tell it where
       // (base URLs come from env for self-host/tests; empty → Google defaults).
       drive: E2E_STORAGE === 'drive-hybrid' ? { apiBase: process.env.DRIVE_API_BASE || null, uploadBase: process.env.DRIVE_UPLOAD_BASE || null } : null,

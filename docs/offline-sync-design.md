@@ -159,16 +159,21 @@ Properties:
   because it's the honest limit of browser-delivered E2E.
 
 ## Phasing (each phase: mock-tested in Node + verified in a real browser)
-- **A — Offline read.** IndexedDB blob cache, read path from cache, online/offline
-  detection, background refresh when online.
-- **B — Offline writes.** Optimistic local writes + the durable `outbox`.
-- **C — Sync + conflicts.** Push/pull engine; index/tasks merge; note "keep
-  both"; "Sync now" + a pending-changes indicator.
-- **D — Safe offline unlock.** Device slot on the E2E vault; WebAuthn PRF
-  (biometric) with PIN and passphrase-only fallbacks; policy knob + TTL;
-  wipe-on-failure.
-- **E — Hardening.** Attachments offline (budgeted), iOS eviction handling, and
-  SRI/version-pinning of the delivered client (with Phase 4 above).
+- **A — Offline read. ✅ Done.** IndexedDB blob cache (`e2e-cache.js`), read path
+  from cache, online/offline detection, PWA shell service worker (`e2e-sw.js`),
+  offline unlock from the cached vault.
+- **B — Offline writes + sync + conflicts. ✅ Done.** Durable outbox + optimistic
+  local writes; sync-on-reconnect; index/tasks merge (`e2e-merge.js`) and note
+  "keep both"; pending/syncing badge.
+- **D — Safe offline unlock. ✅ Done (biometric path device-verified).** A device
+  slot on the E2E vault (`e2e-crypto` createDeviceSlot/openDeviceSlot) wraps the
+  DEK + login credential under a WebAuthn-PRF secret (`e2e-webauthn.js`), stored
+  locally only; passphrase remains the fallback; `DEVICE_UNLOCK=off` policy knob.
+  Verified end-to-end against a CDP virtual authenticator (enroll → unlock with no
+  passphrase → note decrypts); the real Face ID / Touch ID tap is confirmed on a
+  device. **Still open:** a PIN fallback, a cache TTL, and wipe-after-N-failures.
+- **E — Hardening (next).** Attachments offline (budgeted), iOS storage-eviction
+  handling, and SRI/version-pinning of the delivered client (with Phase 4 above).
 
 ## How this reconciles with the in-progress hosting migration
 The migration target **changes**: not classic→hosted-classic, but **classic→E2E**

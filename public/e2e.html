@@ -114,6 +114,7 @@
         <div class="err" id="authErr"></div>
         <button type="submit" class="primary" id="authSubmit">Sign in</button>
       </form>
+      <button class="primary hidden" id="bioUnlockBtn" style="margin-top:10px;background:var(--panel2);color:var(--ink);border:1px solid var(--border)">🔓 Unlock with Face ID / Touch ID</button>
       <button class="linkbtn hidden" id="toggleMode">Create an account</button>
       <button class="linkbtn hidden" id="forgotLink">Forgot passphrase? Use your recovery key</button>
 
@@ -144,6 +145,7 @@
       <button id="tasksBtn">Tasks <span id="taskBadge" class="badge hidden"></span></button>
       <button id="exportBtn">Export</button>
       <button id="offlineBtn">Offline copy</button>
+      <button id="bioEnrollBtn" class="hidden">Enable Face ID unlock</button>
       <button id="changePassBtn">Change passphrase</button>
       <button id="logoutBtn">Log out</button>
     </header>
@@ -226,6 +228,7 @@
   <script src="/js/e2e-drive-client.js"></script>
   <script src="/js/e2e-cache.js"></script>
   <script src="/js/e2e-merge.js"></script>
+  <script src="/js/e2e-webauthn.js"></script>
   <script src="/js/e2e-app.js"></script>
 </body>
 </html>

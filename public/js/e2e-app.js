@@ -15,6 +15,7 @@
   var X = window.CoveE2EExport;
   var Cache = window.CoveE2ECache;
   var Merge = window.CoveE2EMerge;
+  var WebAuthn = window.CoveE2EWebAuthn;
   var $ = function (id) { return document.getElementById(id); };
   var randHex = function () { var u = new Uint8Array(8); crypto.getRandomValues(u); return Array.prototype.map.call(u, function (x) { return ('0' + x.toString(16)).slice(-2); }).join(''); };
   var MAX_ATT = 5 * 1024 * 1024; // 5 MB per attachment
@@ -84,7 +85,7 @@
   })();
 
   var state = { csrf: null, dek: null, username: null, index: null, indexVersion: 0, wsId: null, noteId: null, note: null, multiuser: true, registration: 'closed', initialized: false, registerMode: false, tasks: null, tasksVersion: 0, viewTasks: false, bodyCache: {}, storage: 'disk', drive: null,
-    online: (typeof navigator !== 'undefined' ? navigator.onLine !== false : true), kv: null, cstore: null, authHash: null, syncing: false };
+    online: (typeof navigator !== 'undefined' ? navigator.onLine !== false : true), kv: null, cstore: null, authHash: null, syncing: false, deviceUnlock: true };
   var saveTimer = null;
 
   // ---- HTTP ----
@@ -187,6 +188,7 @@
       var st = (await req('GET', '/api/status')).json || {};
       state.online = true;
       state.multiuser = true; state.registration = st.registration || 'closed'; state.initialized = !!st.initialized;
+      state.deviceUnlock = st.deviceUnlock !== false;
       showAuth();
     } catch (_e) {
       // Server unreachable → offline. Allow unlocking cached data (read-only).
@@ -212,6 +214,11 @@
     $('authSubmit').textContent = reg ? 'Create account' : 'Sign in';
     var canToggle = !offline && !firstRun && (state.registration === 'open' || state.registration === 'invite');
     $('toggleMode').classList.toggle('hidden', !canToggle);
+    // Biometric unlock: offered when signing in (not registering), the policy
+    // allows it, and the platform supports WebAuthn. The per-user device slot is
+    // checked on click (we don't know the username yet).
+    var canBio = !reg && state.deviceUnlock !== false && !!(WebAuthn && WebAuthn.supported());
+    $('bioUnlockBtn').classList.toggle('hidden', !canBio);
     $('toggleMode').textContent = state.registerMode ? 'Have an account? Sign in' : 'Create an account';
     $('authErr').textContent = '';
   }
@@ -298,7 +305,7 @@
     if (!state.cstore) initCache(state.username);
     await loadIndex();
     await loadTasks();
-    renderWorkspaces(); renderNotes(); clearEditor(); updateBadge(); updateNetUI();
+    renderWorkspaces(); renderNotes(); clearEditor(); updateBadge(); updateNetUI(); updateBioEnroll();
     // Push anything queued from a prior offline session, then warm the cache so
     // everything is readable offline later (syncOutbox does both).
     if (state.online) syncOutbox();
@@ -310,7 +317,44 @@
     $('whoami').textContent = state.username;
     await loadIndex();
     await loadTasks();
-    renderWorkspaces(); renderNotes(); clearEditor(); updateBadge(); updateNetUI();
+    renderWorkspaces(); renderNotes(); clearEditor(); updateBadge(); updateNetUI(); updateBioEnroll();
+  }
+  // Show the "Enable Face ID" action when the platform + policy allow it.
+  function updateBioEnroll() {
+    var can = !!(WebAuthn && WebAuthn.supported()) && state.deviceUnlock !== false && !!state.kv;
+    var el = $('bioEnrollBtn'); if (el) el.classList.toggle('hidden', !can);
+  }
+  // Enroll this device: confirm the passphrase, get a biometric-held secret, and
+  // wrap the DEK into a device slot stored locally (never on the server).
+  async function bioEnroll() {
+    if (!(WebAuthn && WebAuthn.supported())) { await dlg.alert('This device or browser doesn’t support biometric unlock.', 'Face ID unlock'); return; }
+    var pass = await dlg.prompt('Confirm your passphrase to enable biometric unlock on this device:', { title: 'Enable Face ID unlock', inputType: 'password', okText: 'Enable' });
+    if (pass == null) return;
+    try {
+      var vault = await Cache.loadVault(state.kv);
+      if (!vault) vault = must(await req('GET', '/api/e2e/vault')).vault;
+      var enr = await WebAuthn.enroll(state.username);
+      var slot = await E2E.createDeviceSlot(vault, pass, enr.prfSecret); // throws if the passphrase is wrong
+      await Cache.saveDeviceSlot(state.kv, { credentialId: enr.credentialId, slot: slot });
+      await dlg.alert('Biometric unlock is on for this device. Next time, unlock with Face ID / Touch ID — your passphrase still works too.', 'Face ID unlock');
+    } catch (e) { await dlg.alert('Could not enable biometric unlock: ' + e.message, 'Face ID unlock'); }
+  }
+  // Gate: unlock with the enrolled biometric instead of the passphrase.
+  async function bioUnlock() {
+    $('authErr').textContent = '';
+    var username = $('username').value.trim();
+    if (!username) { $('authErr').textContent = 'Enter your username first.'; return; }
+    if (!(WebAuthn && WebAuthn.supported())) { $('authErr').textContent = 'Biometric unlock isn’t available here.'; return; }
+    try {
+      initCache(username);
+      var rec = await Cache.loadDeviceSlot(state.kv);
+      if (!rec) { $('authErr').textContent = 'No biometric unlock is set up for “' + username + '” on this device — use your passphrase.'; return; }
+      var auth = await WebAuthn.authenticate(rec.credentialId);
+      var opened = await E2E.openDeviceSlot(rec.slot, auth.prfSecret); // { dek, authHash }
+      state.username = username; state.dek = opened.dek; state.authHash = opened.authHash;
+      if (state.online) { await ensureSession(); await enterApp(); }
+      else { await enterAppOffline(); }
+    } catch (e) { $('authErr').textContent = 'Biometric unlock failed: ' + e.message; }
   }
   // Connectivity badge. Nothing is disabled offline — edits queue locally and
   // sync on reconnect. Shows "Offline · N pending", "Syncing…", or "N pending".
@@ -707,6 +751,8 @@
     $('newWsBtn').addEventListener('click', addWorkspace);
     $('deleteNoteBtn').addEventListener('click', deleteNote);
     $('changePassBtn').addEventListener('click', changePassphrase);
+    $('bioEnrollBtn').addEventListener('click', bioEnroll);
+    $('bioUnlockBtn').addEventListener('click', bioUnlock);
     $('noteTitle').addEventListener('input', scheduleSave);
     $('noteBody').addEventListener('input', scheduleSave);
     $('noteSearch').addEventListener('input', async function () {
