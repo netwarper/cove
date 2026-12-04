@@ -1,0 +1,115 @@
+'use strict';
+/* public/js/e2e-cache.js — the Phase A offline blob cache. Logic is exercised
+ * under Node with an in-memory KV and a fake backend that implements the same
+ * blobstore contract (get/put/del/manifest) + a toggleable online flag. */
+const C = require('../public/js/e2e-cache');
+const { harness } = require('./helpers');
+
+const t = harness('e2e-cache');
+
+// A fake backend matching the blobstore contract, with a network on/off switch.
+function fakeBackend() {
+  const m = new Map(); // id -> { iv, ct, version }
+  const api = {
+    up: true,
+    _throwIfDown() { if (!api.up) throw Object.assign(new Error('offline'), { offline: true }); },
+    async get(id) { api._throwIfDown(); return m.has(id) ? Object.assign({}, m.get(id)) : null; },
+    async put(id, blob, ifVersion) {
+      api._throwIfDown();
+      const cur = m.get(id); const curV = cur ? cur.version : 0;
+      if (ifVersion !== undefined && ifVersion !== null && Number(ifVersion) !== curV) throw Object.assign(new Error('conflict'), { status: 409, current: curV });
+      const next = { iv: blob.iv, ct: blob.ct, version: curV + 1 }; m.set(id, next); return { id, version: next.version };
+    },
+    async del(id) { api._throwIfDown(); return m.delete(id); },
+    async manifest() { api._throwIfDown(); return [...m.entries()].map(([id, b]) => ({ id, version: b.version })); },
+    // test helpers (bypass the "network")
+    _seed(id, blob) { const curV = (m.get(id) || {}).version || 0; m.set(id, { iv: blob.iv, ct: blob.ct, version: curV + 1 }); },
+    _raw(id) { return m.get(id); },
+  };
+  return api;
+}
+
+(async () => {
+  try {
+    // --- warm() pulls everything into the cache, then offline reads serve it ---
+    let be = fakeBackend();
+    be._seed('index', { iv: 'i', ct: 'I' });
+    be._seed('note-1', { iv: 'a', ct: 'A' });
+    be._seed('tasks', { iv: 't', ct: 'T' });
+    let kv = C.memKV();
+    let online = true;
+    const store = C.makeCachingStore({ backend: be, kv, online: () => online });
+
+    let w = await store.warm();
+    t.eq(w.cached, 3, 'warm cached all three blobs');
+    t.eq((await kv.keys()).filter((k) => k.startsWith('b:')).length, 3, 'three blobs now in the KV');
+
+    // go offline: reads come from the cache
+    online = false;
+    t.eq((await store.get('note-1')).ct, 'A', 'offline read served from cache');
+    const man = (await store.manifest()).map((x) => x.id).sort();
+    t.eq(man.join(','), 'index,note-1,tasks', 'offline manifest comes from the cache');
+    t.eq(await store.get('missing'), null, 'offline read of an uncached blob is null');
+
+    // --- write-through: an online read refreshes the cache ---
+    online = true;
+    be._seed('note-1', { iv: 'a2', ct: 'A2' }); // upstream now v2
+    t.eq((await store.get('note-1')).ct, 'A2', 'online get returns the fresh blob');
+    online = false;
+    t.eq((await store.get('note-1')).ct, 'A2', 'cache was written through to the new version');
+
+    // --- online get falls back to cache when the network throws ---
+    online = true; be.up = false;
+    t.eq((await store.get('index')).ct, 'I', 'network failure falls back to the cached copy');
+    t.eq((await store.manifest()).length, 3, 'manifest falls back to cache on network failure');
+    be.up = true;
+
+    // --- a blob deleted upstream is evicted from the cache on next online get ---
+    await be.del('tasks');
+    t.eq(await store.get('tasks'), null, 'deleted-upstream blob reads null online');
+    online = false;
+    t.eq(await store.get('tasks'), null, 'and is gone from the cache too');
+    online = true;
+
+    // --- put() goes to the backend and refreshes the cache to the new version ---
+    const r = await store.put('note-1', { iv: 'a3', ct: 'A3' }, 2);
+    t.eq(r.version, 3, 'put returns the new version');
+    online = false;
+    t.eq((await store.get('note-1')).version, 3, 'cache reflects the written version offline');
+    online = true;
+
+    // --- put conflict (409) propagates and leaves the cache untouched ---
+    let conflict = false;
+    try { await store.put('note-1', { iv: 'x', ct: 'y' }, 1); } catch (e) { conflict = e.status === 409; }
+    t.ok(conflict, 'stale put throws 409');
+    online = false;
+    t.eq((await store.get('note-1')).ct, 'A3', 'cache unchanged after a conflicted put');
+    online = true;
+
+    // --- warm() prunes cache entries that no longer exist upstream ---
+    be = fakeBackend(); be._seed('index', { iv: 'i', ct: 'I' }); // fresh backend with only 'index'
+    const store2 = C.makeCachingStore({ backend: be, kv, online: () => online });
+    w = await store2.warm();
+    t.ok(w.pruned >= 1, 'warm pruned blobs gone upstream');
+    online = false;
+    t.eq(await store2.get('note-1'), null, 'pruned blob is no longer cached');
+    t.eq((await store2.get('index')).ct, 'I', 'surviving blob still cached');
+    online = true;
+
+    // --- vault descriptor caching (enables offline unlock) ---
+    const vkv = C.memKV();
+    t.eq(await C.loadVault(vkv), null, 'no cached vault initially');
+    await C.saveVault(vkv, { v: 1, kdf: { salt: 's' }, slots: { pass: {}, recovery: {} } });
+    const v = await C.loadVault(vkv);
+    t.ok(v && v.slots && v.slots.pass, 'vault descriptor round-trips through the cache');
+
+    // --- openKV falls back to memory when IndexedDB is absent (Node) ---
+    const kv2 = C.openKV('x');
+    await kv2.set('k', { ok: 1 });
+    t.eq((await kv2.get('k')).ok, 1, 'openKV returns a working KV under Node (memory fallback)');
+  } catch (ex) {
+    t.ok(false, 'unexpected exception: ' + (ex && ex.stack || ex));
+  } finally {
+    t.done();
+  }
+})();
