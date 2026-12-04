@@ -257,6 +257,12 @@ the server-side conveniences that depend on reading your content are the price.
   clearly disabling the classic features that can't survive the move
   (attachments, tasks, history), and SRI/pinning for the delivered JS.
 
+- **Phase 5 — offline + safe offline unlock (proposed).** Make the E2E client
+  usable on a phone with full offline read/create/edit and sync-on-reconnect, and
+  cache the key safely for offline unlock (a device slot wrapped by a biometric /
+  PIN, never stored raw). Design + phasing in
+  [`offline-sync-design.md`](offline-sync-design.md).
+
 Phases 2–4 are each substantial. Recommended next step: Phase 2 behind the flag,
 so a zero-knowledge instance exists end-to-end for one vault before the
 client-side feature work.
