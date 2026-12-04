@@ -5,6 +5,11 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>Cove — private</title>
 <link rel="icon" href="/icon.svg">
+<link rel="manifest" href="/manifest.webmanifest">
+<meta name="theme-color" content="#3b6cf6">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Cove">
+<link rel="apple-touch-icon" href="/icons/apple-touch-icon.png">
 <style>
   :root { --bg:#f4f6fb; --panel:#fff; --panel2:#fbfcfe; --ink:#1f2430; --muted:#6b7488; --border:#e2e6ef; --accent:#3b6ef5; --danger:#e5484d; }
   @media (prefers-color-scheme: dark){ :root{ --bg:#14161c; --panel:#1c1f27; --panel2:#21252f; --ink:#e7eaf0; --muted:#9aa3b2; --border:#2a2f3a; --accent:#5b86f7; } }
@@ -49,6 +54,8 @@
   .modal { background:var(--panel); border:1px solid var(--border); border-radius:12px; padding:20px; max-width:420px; }
   .modal code { display:block; background:var(--panel2); padding:10px; border-radius:8px; word-break:break-all; margin:10px 0; font-size:14px; }
   .badge { background:var(--danger); color:#fff; border-radius:10px; padding:0 6px; font-size:11px; font-weight:700; margin-left:2px; }
+  .netbadge { background:#9a6a00; color:#fff; border-radius:8px; padding:2px 8px; font-size:11px; font-weight:700; }
+  @media (prefers-color-scheme: dark){ .netbadge{ background:#b8860b; } }
   #tasksView .taskadd { display:flex; gap:8px; margin-top:10px; }
   #tasksView .taskadd input#taskText { flex:1; padding:8px 10px; border:1px solid var(--border); border-radius:8px; background:var(--panel2); color:var(--ink); }
   #tasksView .taskadd input#taskDue, #tasksView .taskadd select#taskRecur { border:1px solid var(--border); border-radius:8px; background:var(--panel2); color:var(--ink); padding:7px; }
@@ -132,6 +139,7 @@
     <header>
       <span class="brand"><img src="/icon.svg" width="20" height="20" alt=""> Cove</span>
       <span class="who">· <span id="whoami"></span></span>
+      <span id="netBadge" class="netbadge hidden">Offline · read-only</span>
       <span class="spacer"></span>
       <button id="tasksBtn">Tasks <span id="taskBadge" class="badge hidden"></span></button>
       <button id="exportBtn">Export</button>
@@ -216,6 +224,7 @@
   <script src="/js/e2e-export.js"></script>
   <script src="/js/e2e-viewer.js"></script>
   <script src="/js/e2e-drive-client.js"></script>
+  <script src="/js/e2e-cache.js"></script>
   <script src="/js/e2e-app.js"></script>
 </body>
 </html>

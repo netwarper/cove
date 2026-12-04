@@ -13,6 +13,7 @@
   var E2E = window.CoveE2E;
   var T = window.CoveE2ETasks;
   var X = window.CoveE2EExport;
+  var Cache = window.CoveE2ECache;
   var $ = function (id) { return document.getElementById(id); };
   var randHex = function () { var u = new Uint8Array(8); crypto.getRandomValues(u); return Array.prototype.map.call(u, function (x) { return ('0' + x.toString(16)).slice(-2); }).join(''); };
   var MAX_ATT = 5 * 1024 * 1024; // 5 MB per attachment
@@ -81,7 +82,8 @@
     };
   })();
 
-  var state = { csrf: null, dek: null, username: null, index: null, indexVersion: 0, wsId: null, noteId: null, note: null, multiuser: true, registration: 'closed', initialized: false, registerMode: false, tasks: null, tasksVersion: 0, viewTasks: false, bodyCache: {}, storage: 'disk', drive: null };
+  var state = { csrf: null, dek: null, username: null, index: null, indexVersion: 0, wsId: null, noteId: null, note: null, multiuser: true, registration: 'closed', initialized: false, registerMode: false, tasks: null, tasksVersion: 0, viewTasks: false, bodyCache: {}, storage: 'disk', drive: null,
+    online: (typeof navigator !== 'undefined' ? navigator.onLine !== false : true), kv: null, cstore: null, readOnly: false };
   var saveTimer = null;
 
   // ---- HTTP ----
@@ -106,51 +108,76 @@
     driveTok.value = r.access_token; driveTok.exp = Date.now() + ((r.expires_in || 3000) * 1000);
     return driveTok.value;
   }
-  async function getBlob(id) {
-    if (blobStore) return blobStore.get(id);
-    var r = await req('GET', '/api/e2e/blob/' + encodeURIComponent(id));
-    return r.status === 404 ? null : must(r);
+  // Raw blob backend — the clean blobstore contract (get→blob|null, put→{version}
+  // or throws {status:409,current}, del→bool, manifest→[{id,version}]), dispatching
+  // to the browser-direct Drive store (drive-hybrid) or the server routes.
+  var rawBackend = {
+    async get(id) {
+      if (blobStore) return blobStore.get(id);
+      var r = await req('GET', '/api/e2e/blob/' + encodeURIComponent(id));
+      if (r.status === 404) return null;
+      return must(r);
+    },
+    async put(id, blob, ifVersion) {
+      if (blobStore) return blobStore.put(id, { iv: blob.iv, ct: blob.ct }, ifVersion); // throws 409 w/ .current
+      var b = { iv: blob.iv, ct: blob.ct }; if (ifVersion != null) b.ifVersion = ifVersion;
+      var r = await req('PUT', '/api/e2e/blob/' + encodeURIComponent(id), b);
+      if (r.status === 409) throw Object.assign(new Error('version conflict'), { status: 409, current: r.json && r.json.current });
+      return must(r);
+    },
+    async del(id) {
+      if (blobStore) return blobStore.del(id);
+      var r = await req('DELETE', '/api/e2e/blob/' + encodeURIComponent(id));
+      return r.status >= 200 && r.status < 300;
+    },
+    async manifest() {
+      if (blobStore) return blobStore.manifest();
+      return must(await req('GET', '/api/e2e/manifest')).blobs || [];
+    },
+  };
+  // Per-account offline cache wrapping the backend. Built at sign-in once we know
+  // the username (so accounts don't share a local cache).
+  function initCache(username) {
+    state.kv = Cache.openKV('cove-e2e:' + String(username || '').toLowerCase());
+    state.cstore = Cache.makeCachingStore({ backend: rawBackend, kv: state.kv, online: function () { return state.online; } });
   }
-  async function putBlob(id, blob, ifVersion) {
-    if (blobStore) {
-      try { return { status: 200, json: await blobStore.put(id, { iv: blob.iv, ct: blob.ct }, ifVersion) }; }
-      catch (e) { return { status: e.status || 400, json: e.status === 409 ? { current: e.current } : { error: e.message } }; }
-    }
-    var b = { iv: blob.iv, ct: blob.ct }; if (ifVersion != null) b.ifVersion = ifVersion;
-    return req('PUT', '/api/e2e/blob/' + encodeURIComponent(id), b);
-  }
-  async function delBlob(id) {
-    if (blobStore) return blobStore.del(id);
-    return req('DELETE', '/api/e2e/blob/' + encodeURIComponent(id));
-  }
+  function store() { return state.cstore || rawBackend; }
+  function getBlob(id) { return store().get(id); }
+  function putBlob(id, blob, ifVersion) { return store().put(id, blob, ifVersion); }
+  function delBlob(id) { return store().del(id); }
 
   // Encrypt + write the index with optimistic concurrency; on a conflict reload
   // the latest and re-apply the mutation once.
   async function mutateIndex(fn) {
     fn(state.index);
     var enc = await E2E.encryptJSON(state.dek, state.index);
-    var r = await putBlob('index', enc, state.indexVersion);
-    if (r.status === 409) {
+    try {
+      state.indexVersion = (await putBlob('index', enc, state.indexVersion)).version;
+    } catch (e) {
+      if (!(e && e.status === 409)) throw e;
       var fresh = await getBlob('index');
       state.index = await E2E.decryptJSON(state.dek, fresh);
       state.indexVersion = fresh.version;
       fn(state.index);
       enc = await E2E.encryptJSON(state.dek, state.index);
-      r = await putBlob('index', enc, state.indexVersion);
+      state.indexVersion = (await putBlob('index', enc, state.indexVersion)).version;
     }
-    state.indexVersion = must(r).version;
   }
 
   async function loadIndex() {
     var b = await getBlob('index');
-    if (!b) {
-      state.index = { v: 1, workspaces: [{ id: 'general', name: 'General' }], notes: [] };
-      state.indexVersion = 0;
-      var enc = await E2E.encryptJSON(state.dek, state.index);
-      state.indexVersion = must(await putBlob('index', enc)).version;
-    } else {
+    if (b) {
       state.index = await E2E.decryptJSON(state.dek, b);
       state.indexVersion = b.version;
+    } else {
+      // No index: a fresh vault (create it) — but offline/read-only we can't write,
+      // so just present an empty workspace rather than erroring.
+      state.index = { v: 1, workspaces: [{ id: 'general', name: 'General' }], notes: [] };
+      state.indexVersion = 0;
+      if (!state.readOnly && state.online) {
+        var enc = await E2E.encryptJSON(state.dek, state.index);
+        state.indexVersion = (await putBlob('index', enc)).version;
+      }
     }
     if (!state.wsId && state.index.workspaces[0]) state.wsId = state.index.workspaces[0].id;
   }
@@ -159,27 +186,32 @@
   async function boot() {
     try {
       var st = (await req('GET', '/api/status')).json || {};
+      state.online = true;
       state.multiuser = true; state.registration = st.registration || 'closed'; state.initialized = !!st.initialized;
       showAuth();
     } catch (_e) {
-      // Server unreachable at load — show the gate with a note rather than a blank page.
+      // Server unreachable → offline. Allow unlocking cached data (read-only).
+      state.online = false;
       showAuth();
-      $('authErr').textContent = 'Can’t reach the server. Check it’s running, then reload.';
+      $('authErr').textContent = 'You’re offline — sign in to read your cached notes (read-only).';
     }
+    updateNetUI();
   }
   function showAuth() {
     $('authGate').classList.remove('hidden'); $('app').classList.add('hidden');
     $('authForm').classList.remove('hidden'); $('recoverForm').classList.add('hidden');
-    var firstRun = !state.initialized;
-    var reg = firstRun || state.registerMode;
+    // Offline you can only sign in (unlock the cached vault), never register.
+    var offline = !state.online;
+    var firstRun = !offline && !state.initialized;
+    var reg = !offline && (firstRun || state.registerMode);
     // "Forgot passphrase?" only makes sense when signing in to an existing vault.
-    $('forgotLink').classList.toggle('hidden', reg || firstRun);
-    $('authTitle').textContent = firstRun ? 'Create the first account (admin)' : (reg ? 'Create an account' : 'Sign in');
+    $('forgotLink').classList.toggle('hidden', reg || firstRun || offline);
+    $('authTitle').textContent = offline ? 'Sign in (offline)' : (firstRun ? 'Create the first account (admin)' : (reg ? 'Create an account' : 'Sign in'));
     $('confirmPass').classList.toggle('hidden', !reg);
     var needInvite = reg && !firstRun && state.registration === 'invite';
     $('inviteCode').classList.toggle('hidden', !needInvite);
     $('authSubmit').textContent = reg ? 'Create account' : 'Sign in';
-    var canToggle = !firstRun && (state.registration === 'open' || state.registration === 'invite');
+    var canToggle = !offline && !firstRun && (state.registration === 'open' || state.registration === 'invite');
     $('toggleMode').classList.toggle('hidden', !canToggle);
     $('toggleMode').textContent = state.registerMode ? 'Have an account? Sign in' : 'Create an account';
     $('authErr').textContent = '';
@@ -192,12 +224,18 @@
     var reg = firstRun || state.registerMode;
     try {
       if (!username) throw new Error('Enter a username.');
+      if (!state.online) { // offline: unlock the cached vault, read-only (never register)
+        if (state.registerMode) throw new Error('You can’t create an account while offline.');
+        await offlineUnlock(username, pass);
+        return;
+      }
       if (reg) {
         if (pass.length < 8) throw new Error('Passphrase must be at least 8 characters.');
         if (pass !== $('confirmPass').value) throw new Error('Passphrases do not match.');
         var made = await E2E.createVault(pass);
         var rr = must(await req('POST', '/api/e2e/register', { username: username, vault: made.vault, authHash: made.authHash, recoveryAuthHash: made.recoveryAuthHash, invite: $('inviteCode').value.trim() }));
         state.csrf = rr.csrf; state.dek = made.dek; state.username = username;
+        initCache(username); await Cache.saveVault(state.kv, made.vault); // cache the (non-secret) descriptor for offline unlock
         showRecovery(made.recoveryKey);
       } else {
         var pre = must(await req('POST', '/api/e2e/prelogin', { username: username }));
@@ -205,9 +243,21 @@
         var lr = must(await req('POST', '/api/e2e/login', { username: username, authHash: authHash }));
         state.csrf = lr.csrf; state.username = username;
         state.dek = (await E2E.unlock(lr.vault, pass)).dek;
+        initCache(username); await Cache.saveVault(state.kv, lr.vault);
       }
       await enterApp();
     } catch (e) { $('authErr').textContent = e.message; }
+  }
+  // Offline sign-in: derive the DEK from the cached vault descriptor + passphrase,
+  // with no server, and enter a read-only app backed by the local blob cache.
+  async function offlineUnlock(username, pass) {
+    initCache(username);
+    var vault = await Cache.loadVault(state.kv);
+    if (!vault) throw new Error('No cached data for “' + username + '” on this device — sign in once while online first.');
+    try { state.dek = (await E2E.unlock(vault, pass)).dek; }
+    catch (_e) { throw new Error('Incorrect passphrase.'); }
+    state.username = username; state.readOnly = true;
+    await enterAppOffline();
   }
   function showRecovery(key) {
     $('recoveryKey').textContent = key;
@@ -229,6 +279,7 @@
       var rewrapped = await E2E.recoverAndRewrap(begin.vault, key, np); // throws on a wrong recovery key
       var commit = must(await req('POST', '/api/e2e/recover/commit', { username: username, recoveryAuthHash: recoveryAuthHash, vault: rewrapped.vault, authHash: rewrapped.authHash }));
       state.csrf = commit.csrf; state.username = username; state.dek = rewrapped.dek;
+      initCache(username); await Cache.saveVault(state.kv, rewrapped.vault);
       await enterApp();
     } catch (e) { $('recErr').textContent = e.message; }
   }
@@ -245,9 +296,29 @@
     $('connectModal').classList.add('hidden');
     $('authGate').classList.add('hidden'); $('app').classList.remove('hidden');
     $('whoami').textContent = state.username;
+    if (!state.cstore) initCache(state.username);
     await loadIndex();
     await loadTasks();
-    renderWorkspaces(); renderNotes(); clearEditor(); updateBadge();
+    renderWorkspaces(); renderNotes(); clearEditor(); updateBadge(); updateNetUI();
+    // Warm the offline cache in the background so everything is readable offline later.
+    if (state.online) state.cstore.warm().catch(function () { /* best effort */ });
+  }
+  // Offline entry: no server session, read-only, backed entirely by the cache.
+  async function enterAppOffline() {
+    $('connectModal').classList.add('hidden');
+    $('authGate').classList.add('hidden'); $('app').classList.remove('hidden');
+    $('whoami').textContent = state.username;
+    await loadIndex();
+    await loadTasks();
+    renderWorkspaces(); renderNotes(); clearEditor(); updateBadge(); updateNetUI();
+  }
+  // Reflect connectivity: show the badge and lock editing when offline / read-only.
+  function updateNetUI() {
+    var off = !state.online || state.readOnly;
+    var badge = $('netBadge');
+    if (badge) { badge.classList.toggle('hidden', !off); badge.textContent = !state.online ? 'Offline · read-only' : 'Read-only'; }
+    ['newNoteBtn', 'newWsBtn', 'deleteNoteBtn', 'attachBtn', 'addTaskBtn', 'changePassBtn'].forEach(function (id) { var el = $(id); if (el) el.disabled = off; });
+    var nt = $('noteTitle'), nb = $('noteBody'); if (nt) nt.readOnly = off; if (nb) nb.readOnly = off;
   }
   async function logout() { try { await req('POST', '/api/logout'); } catch (_e) {} location.reload(); }
 
@@ -299,7 +370,7 @@
     var id = randHex();
     var note = { id: id, wsId: state.wsId, title: 'Untitled', body: '', updatedAt: Date.now(), attachments: [] };
     var enc = await E2E.encryptJSON(state.dek, note);
-    must(await putBlob('note-' + id, enc));
+    await putBlob('note-' + id, enc);
     state.bodyCache[id] = '';
     await mutateIndex(function (ix) { ix.notes.push({ id: id, wsId: note.wsId, title: note.title, updatedAt: note.updatedAt }); });
     state.note = note; state.noteId = id;
@@ -312,10 +383,11 @@
   function scheduleSave() { clearTimeout(saveTimer); saveTimer = setTimeout(saveNote, 600); $('saveState').textContent = 'saving…'; }
   async function saveNote() {
     if (!state.note) return;
+    if (state.readOnly || !state.online) { $('saveState').textContent = 'offline — changes not saved'; return; } // phase A: read-only offline
     state.note.title = $('noteTitle').value; state.note.body = $('noteBody').value; state.note.updatedAt = Date.now();
     var enc = await E2E.encryptJSON(state.dek, state.note);
     try {
-      must(await putBlob('note-' + state.note.id, enc)); // last-writer-wins for note bodies
+      await putBlob('note-' + state.note.id, enc); // last-writer-wins for note bodies
       state.bodyCache[state.note.id] = state.note.body;
       await mutateIndex(function (ix) { var e = ix.notes.find(function (n) { return n.id === state.note.id; }); if (e) { e.title = state.note.title; e.updatedAt = state.note.updatedAt; } });
       $('saveState').textContent = 'saved ✓'; renderNotes();
@@ -343,7 +415,7 @@
     try {
       var bytes = await readFileBytes(file);
       var id = randHex();
-      must(await putBlob('att-' + id, await E2E.encryptBytes(state.dek, bytes)));
+      await putBlob('att-' + id, await E2E.encryptBytes(state.dek, bytes));
       state.note.attachments.push({ id: id, name: file.name || 'file', type: file.type || 'application/octet-stream', size: file.size });
       await saveNote();
       renderAttachments();
@@ -396,21 +468,25 @@
   // ---- tasks (own encrypted blob) ----
   async function loadTasks() {
     var b = await getBlob('tasks');
-    if (!b) { state.tasks = { v: 1, items: [] }; state.tasksVersion = must(await putBlob('tasks', await E2E.encryptJSON(state.dek, state.tasks))).version; }
-    else { state.tasks = await E2E.decryptJSON(state.dek, b); state.tasksVersion = b.version; if (!Array.isArray(state.tasks.items)) state.tasks.items = []; }
+    if (b) { state.tasks = await E2E.decryptJSON(state.dek, b); state.tasksVersion = b.version; if (!Array.isArray(state.tasks.items)) state.tasks.items = []; }
+    else {
+      state.tasks = { v: 1, items: [] }; state.tasksVersion = 0;
+      if (!state.readOnly && state.online) state.tasksVersion = (await putBlob('tasks', await E2E.encryptJSON(state.dek, state.tasks))).version;
+    }
   }
   async function mutateTasks(fn) {
     fn(state.tasks);
     var enc = await E2E.encryptJSON(state.dek, state.tasks);
-    var r = await putBlob('tasks', enc, state.tasksVersion);
-    if (r.status === 409) {
+    try {
+      state.tasksVersion = (await putBlob('tasks', enc, state.tasksVersion)).version;
+    } catch (e) {
+      if (!(e && e.status === 409)) throw e;
       var fresh = await getBlob('tasks');
       state.tasks = await E2E.decryptJSON(state.dek, fresh); state.tasksVersion = fresh.version;
       fn(state.tasks);
       enc = await E2E.encryptJSON(state.dek, state.tasks);
-      r = await putBlob('tasks', enc, state.tasksVersion);
+      state.tasksVersion = (await putBlob('tasks', enc, state.tasksVersion)).version;
     }
-    state.tasksVersion = must(r).version;
     updateBadge();
   }
   function updateBadge() {
@@ -565,6 +641,12 @@
     $('forgotLink').addEventListener('click', function () { $('authForm').classList.add('hidden'); $('toggleMode').classList.add('hidden'); $('forgotLink').classList.add('hidden'); $('recoverForm').classList.remove('hidden'); });
     $('backToLogin').addEventListener('click', function () { $('recoverForm').classList.add('hidden'); showAuth(); });
     $('recoverForm').addEventListener('submit', function (e) { e.preventDefault(); doRecover(); });
+    // React to connectivity changes: flip the badge / read-only lock, and re-warm
+    // the cache when we come back online.
+    window.addEventListener('online', function () { state.online = true; updateNetUI(); if (state.cstore) state.cstore.warm().catch(function () {}); });
+    window.addEventListener('offline', function () { state.online = false; updateNetUI(); });
+    // Service worker so the app shell loads with no network (offline launch).
+    if ('serviceWorker' in navigator) { try { navigator.serviceWorker.register('/e2e-sw.js'); } catch (_e) { /* non-fatal */ } }
     boot();
   });
 })();
