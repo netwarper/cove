@@ -12,11 +12,14 @@
  * does not coexist with the classic sw.js on the same deployment. */
 'use strict';
 
-const CACHE = 'cove-e2e-shell-v1';
+const CACHE = 'cove-e2e-shell-v2';
+// Must list EVERY script e2e.html loads, so a first-launch-offline still boots
+// (network-first also backfills the cache on any online load, but the precache
+// shouldn't depend on that). Keep in sync with the <script> tags in e2e.html.
 const SHELL = [
   '/', '/e2e.html',
   '/js/e2e-crypto.js', '/js/e2e-tasks.js', '/js/e2e-export.js', '/js/e2e-viewer.js',
-  '/js/e2e-drive-client.js', '/js/e2e-cache.js', '/js/e2e-app.js',
+  '/js/e2e-drive-client.js', '/js/e2e-cache.js', '/js/e2e-merge.js', '/js/e2e-webauthn.js', '/js/e2e-app.js',
   '/manifest.webmanifest', '/icon.svg',
   '/icons/icon-192.png', '/icons/icon-512.png', '/icons/icon-maskable-512.png', '/icons/apple-touch-icon.png',
 ];

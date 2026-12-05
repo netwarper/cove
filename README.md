@@ -315,8 +315,17 @@ read your notes, run with `E2E=1`: a dedicated client encrypts and decrypts
 entirely in the browser, and the server (and any Google Drive behind it) only
 ever hold ciphertext. It supports notes (title + body search), tasks (reminders +
 recurrence), encrypted attachments, Markdown export, a standalone offline viewer,
-and forgot-passphrase recovery. Choose where the ciphertext lives with
-`E2E_STORAGE`:
+and forgot-passphrase recovery.
+
+It also **installs as an app** (Add to Home Screen / Install) and **works fully
+offline**: read, create and edit with no connection, syncing automatically on
+reconnect with conflict-safe merges (a conflicting note is kept both ways, never
+lost). Unlock with **Face ID / Touch ID or a PIN** (the passphrase always works
+as a fallback; `DEVICE_UNLOCK=off` disables cached unlock). At sign-up you can
+pick the **KDF suite** (PBKDF2-SHA-256 or -SHA-512; AES-256-GCM throughout, which
+is already post-quantum-sound). See
+[`docs/offline-sync-design.md`](docs/offline-sync-design.md) for the offline/
+biometric design. Choose where the ciphertext lives with `E2E_STORAGE`:
 
 | `E2E_STORAGE` | Where blobs live | Server in the data path? |
 |---------------|------------------|--------------------------|
@@ -356,6 +365,7 @@ All optional, via environment variables (or a `.env` file):
 | `REGISTRATION` | `closed` | Who may register (multi-user / E2E): `closed` / `invite` / `open` |
 | `E2E` | `0` | Zero-knowledge mode (the server never sees a key or plaintext) |
 | `E2E_STORAGE` | `disk` | Where E2E ciphertext lives: `disk` / `drive-server` / `drive-hybrid` |
+| `DEVICE_UNLOCK` | `on` | Biometric/PIN cached unlock for E2E; `off` requires the passphrase every time |
 | `DRIVE_CLIENT_ID` / `DRIVE_CLIENT_SECRET` / `DRIVE_REDIRECT_URI` | _(off)_ | Google OAuth client for the Drive storage modes ([setup](docs/google-drive-setup.md)) |
 
 See [`docs/server-hosting.md`](docs/server-hosting.md) and
