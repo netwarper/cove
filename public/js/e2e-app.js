@@ -217,8 +217,10 @@
     // Biometric unlock: offered when signing in (not registering), the policy
     // allows it, and the platform supports WebAuthn. The per-user device slot is
     // checked on click (we don't know the username yet).
-    var canBio = !reg && state.deviceUnlock !== false && !!(WebAuthn && WebAuthn.supported());
-    $('bioUnlockBtn').classList.toggle('hidden', !canBio);
+    // Quick-unlock (biometric or PIN) is offered whenever signing in and the
+    // policy allows it; the per-user slot + method are resolved on click.
+    var canQuick = !reg && state.deviceUnlock !== false;
+    $('bioUnlockBtn').classList.toggle('hidden', !canQuick);
     $('toggleMode').textContent = state.registerMode ? 'Have an account? Sign in' : 'Create an account';
     $('authErr').textContent = '';
   }
@@ -305,7 +307,7 @@
     if (!state.cstore) initCache(state.username);
     await loadIndex();
     await loadTasks();
-    renderWorkspaces(); renderNotes(); clearEditor(); updateBadge(); updateNetUI(); updateBioEnroll(); requestPersistence();
+    renderWorkspaces(); renderNotes(); clearEditor(); updateBadge(); updateNetUI(); updateDeviceEnroll(); requestPersistence();
     // Push anything queued from a prior offline session, then warm the cache so
     // everything is readable offline later (syncOutbox does both).
     if (state.online) syncOutbox();
@@ -317,47 +319,86 @@
     $('whoami').textContent = state.username;
     await loadIndex();
     await loadTasks();
-    renderWorkspaces(); renderNotes(); clearEditor(); updateBadge(); updateNetUI(); updateBioEnroll(); requestPersistence();
+    renderWorkspaces(); renderNotes(); clearEditor(); updateBadge(); updateNetUI(); updateDeviceEnroll(); requestPersistence();
   }
   // Ask the browser to keep our storage (the offline cache + device slot) from
   // being evicted — notably Safari, which clears PWA storage after ~7 idle days.
   function requestPersistence() { try { if (navigator.storage && navigator.storage.persist) navigator.storage.persist(); } catch (_e) { /* best effort */ } }
-  // Show the "Enable Face ID" action when the platform + policy allow it.
-  function updateBioEnroll() {
-    var can = !!(WebAuthn && WebAuthn.supported()) && state.deviceUnlock !== false && !!state.kv;
-    var el = $('bioEnrollBtn'); if (el) el.classList.toggle('hidden', !can);
+  // Show the enroll actions the policy allows: biometric (needs WebAuthn) and/or
+  // a PIN (works anywhere).
+  function updateDeviceEnroll() {
+    var policy = state.deviceUnlock !== false && !!state.kv;
+    var bioEl = $('bioEnrollBtn'); if (bioEl) bioEl.classList.toggle('hidden', !(policy && WebAuthn && WebAuthn.supported()));
+    var pinEl = $('pinEnrollBtn'); if (pinEl) pinEl.classList.toggle('hidden', !policy);
   }
-  // Enroll this device: confirm the passphrase, get a biometric-held secret, and
-  // wrap the DEK into a device slot stored locally (never on the server).
+  async function enrolledVault() { var v = await Cache.loadVault(state.kv); if (!v) v = must(await req('GET', '/api/e2e/vault')).vault; return v; }
+
+  // Enable biometric (Face ID / Touch ID) unlock: confirm the passphrase, get a
+  // biometric-held secret, wrap the DEK + authHash into a local device slot.
   async function bioEnroll() {
     if (!(WebAuthn && WebAuthn.supported())) { await dlg.alert('This device or browser doesn’t support biometric unlock.', 'Face ID unlock'); return; }
     var pass = await dlg.prompt('Confirm your passphrase to enable biometric unlock on this device:', { title: 'Enable Face ID unlock', inputType: 'password', okText: 'Enable' });
     if (pass == null) return;
     try {
-      var vault = await Cache.loadVault(state.kv);
-      if (!vault) vault = must(await req('GET', '/api/e2e/vault')).vault;
+      var vault = await enrolledVault();
       var enr = await WebAuthn.enroll(state.username);
       var slot = await E2E.createDeviceSlot(vault, pass, enr.prfSecret); // throws if the passphrase is wrong
-      await Cache.saveDeviceSlot(state.kv, { credentialId: enr.credentialId, slot: slot });
+      await Cache.saveDeviceSlot(state.kv, { kind: 'bio', credentialId: enr.credentialId, slot: slot });
       await dlg.alert('Biometric unlock is on for this device. Next time, unlock with Face ID / Touch ID — your passphrase still works too.', 'Face ID unlock');
     } catch (e) { await dlg.alert('Could not enable biometric unlock: ' + e.message, 'Face ID unlock'); }
   }
-  // Gate: unlock with the enrolled biometric instead of the passphrase.
-  async function bioUnlock() {
+  // Set a numeric PIN for quick unlock (weaker than biometric: stretched + salted,
+  // guarded by the slot's TTL + wipe-after-N).
+  async function pinEnroll() {
+    var vals = await dlg.form({
+      title: 'Set a device PIN',
+      message: 'A PIN unlocks this device without your full passphrase. At least 4 digits. It’s weaker than Face ID — your passphrase still works.',
+      fields: [
+        { name: 'pass', label: 'Your passphrase', type: 'password' },
+        { name: 'pin', label: 'New PIN (digits)', type: 'password' },
+        { name: 'pin2', label: 'Confirm PIN', type: 'password' },
+      ],
+      validate: function (v) {
+        if (!v.pass) return 'Enter your passphrase.';
+        if (!/^[0-9]{4,}$/.test(v.pin)) return 'PIN must be at least 4 digits.';
+        if (v.pin !== v.pin2) return 'PINs do not match.';
+        return null;
+      },
+      buttons: [{ label: 'Cancel', value: null }, { label: 'Set PIN', collect: true, primary: true }],
+    });
+    if (!vals) return;
+    try {
+      var vault = await enrolledVault();
+      var salt = E2E.randomSaltB64();
+      var secret = await E2E.deviceSecretFromPin(vals.pin, salt);
+      var slot = await E2E.createDeviceSlot(vault, vals.pass, secret); // throws if the passphrase is wrong
+      await Cache.saveDeviceSlot(state.kv, { kind: 'pin', salt: salt, slot: slot });
+      await dlg.alert('PIN unlock is on for this device.', 'Device PIN');
+    } catch (e) { await dlg.alert('Could not set a PIN: ' + e.message, 'Device PIN'); }
+  }
+
+  // Gate: unlock with the enrolled device method (biometric or PIN). Works online
+  // and offline. A cancelled prompt doesn't count as a failure; a wrong secret does.
+  async function deviceUnlock() {
     $('authErr').textContent = '';
     var username = $('username').value.trim();
     if (!username) { $('authErr').textContent = 'Enter your username first.'; return; }
-    if (!(WebAuthn && WebAuthn.supported())) { $('authErr').textContent = 'Biometric unlock isn’t available here.'; return; }
     initCache(username);
     var rec = await Cache.loadDeviceSlot(state.kv); // null if none, or expired past the TTL
-    if (!rec) { $('authErr').textContent = 'No active biometric unlock for “' + username + '” on this device — use your passphrase.'; return; }
-    // The authenticator step (may be cancelled/unsupported) does NOT count as a
-    // failed unlock — only a wrong-secret unwrap does, toward the wipe guard.
-    var auth;
-    try { auth = await WebAuthn.authenticate(rec.credentialId); }
-    catch (e) { $('authErr').textContent = 'Biometric unlock cancelled or unavailable: ' + e.message; return; }
+    if (!rec) { $('authErr').textContent = 'No active quick unlock for “' + username + '” on this device — use your passphrase.'; return; }
+    var secret;
     try {
-      var opened = await E2E.openDeviceSlot(rec.slot, auth.prfSecret); // { dek, authHash }
+      if (rec.kind === 'pin') {
+        var pin = await dlg.prompt('Enter your device PIN:', { title: 'Unlock', inputType: 'password', okText: 'Unlock' });
+        if (pin == null) return;
+        secret = await E2E.deviceSecretFromPin(pin, rec.salt);
+      } else {
+        if (!(WebAuthn && WebAuthn.supported())) { $('authErr').textContent = 'Biometric unlock isn’t available here — use your passphrase.'; return; }
+        secret = (await WebAuthn.authenticate(rec.credentialId)).prfSecret;
+      }
+    } catch (e) { $('authErr').textContent = 'Unlock cancelled or unavailable: ' + e.message; return; }
+    try {
+      var opened = await E2E.openDeviceSlot(rec.slot, secret); // { dek, authHash } — throws on a wrong secret/PIN
       await Cache.recordDeviceSuccess(state.kv);
       state.username = username; state.dek = opened.dek; state.authHash = opened.authHash;
       if (state.online) { await ensureSession(); await enterApp(); }
@@ -365,8 +406,8 @@
     } catch (e) {
       var r = await Cache.recordDeviceFailure(state.kv);
       $('authErr').textContent = r.wiped
-        ? 'Too many failed attempts — biometric unlock was removed on this device. Use your passphrase.'
-        : ('Biometric unlock failed (' + r.remaining + ' left): ' + e.message);
+        ? 'Too many failed attempts — quick unlock was removed on this device. Use your passphrase.'
+        : ('Unlock failed (' + r.remaining + ' attempts left).');
     }
   }
   // Connectivity badge. Nothing is disabled offline — edits queue locally and
@@ -765,7 +806,8 @@
     $('deleteNoteBtn').addEventListener('click', deleteNote);
     $('changePassBtn').addEventListener('click', changePassphrase);
     $('bioEnrollBtn').addEventListener('click', bioEnroll);
-    $('bioUnlockBtn').addEventListener('click', bioUnlock);
+    $('pinEnrollBtn').addEventListener('click', pinEnroll);
+    $('bioUnlockBtn').addEventListener('click', deviceUnlock);
     $('noteTitle').addEventListener('input', scheduleSave);
     $('noteBody').addEventListener('input', scheduleSave);
     $('noteSearch').addEventListener('input', async function () {

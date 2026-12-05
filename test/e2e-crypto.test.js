@@ -113,5 +113,16 @@ const t = harness('e2e-crypto');
   try { await E2E.createDeviceSlot(made.vault, 'not the passphrase', deviceSecret); } catch (_e) { wrongEnroll = true; }
   t.ok(wrongEnroll, 'enrolling a device slot requires the correct passphrase');
 
+  // PIN-derived device secret (same slot mechanism, stretched + salted)
+  const pinSalt = E2E.randomSaltB64();
+  const pinSecret = await E2E.deviceSecretFromPin('13579', pinSalt);
+  const pinSlot = await E2E.createDeviceSlot(made.vault, PASS, pinSecret);
+  const pinOpened = await E2E.openDeviceSlot(pinSlot, await E2E.deviceSecretFromPin('13579', pinSalt));
+  t.ok(!!(await E2E.decryptJSON(pinOpened.dek, blob)), 'a PIN device slot unlocks the DEK');
+  let wrongPin = false;
+  try { await E2E.openDeviceSlot(pinSlot, await E2E.deviceSecretFromPin('00000', pinSalt)); } catch (_e) { wrongPin = true; }
+  t.ok(wrongPin, 'a wrong PIN cannot open the slot');
+  t.ok((await E2E.deviceSecretFromPin('13579', pinSalt)) !== (await E2E.deviceSecretFromPin('13579', E2E.randomSaltB64())), 'the per-slot salt makes the PIN secret unique');
+
   return t.done();
 })().catch((e) => { t.ok(false, 'unexpected exception: ' + e.stack); t.done(); });

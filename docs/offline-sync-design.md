@@ -175,14 +175,16 @@ Properties:
   locally only; passphrase remains the fallback; `DEVICE_UNLOCK=off` policy knob.
   Verified end-to-end against a CDP virtual authenticator (enroll → unlock with no
   passphrase → note decrypts); the real Face ID / Touch ID tap is confirmed on a
-  device. **Still open:** a PIN fallback, a cache TTL, and wipe-after-N-failures.
-- **E — Hardening. ✅ Mostly done.** Device slot TTL (14 days) + wipe after 5
-  failed unlocks; attachments cached offline under a size budget (essentials
-  always cached); `navigator.storage.persist()` requested to resist eviction;
-  and out-of-band client verification via `scripts/client-fingerprint.js` (same-
-  origin SRI is not a real control here — see the threat model). **Still open:**
-  a PIN fallback for devices without biometrics, and shipping the client as a
-  packaged app/extension for the strongest anti-tamper posture.
+  device. The device slot has a 14-day TTL and a wipe-after-5-failures guard, and
+  a **PIN fallback** (for devices without biometrics) opens the same slot via a
+  stretched + salted PIN-derived secret. Passphrase remains the always-on fallback.
+- **E — Hardening. ✅ Done.** Device slot TTL (14 days) + wipe after 5 failed
+  unlocks; the PIN fallback (above); attachments cached offline under a size
+  budget (essentials always cached); `navigator.storage.persist()` requested to
+  resist eviction; and out-of-band client verification via
+  `scripts/client-fingerprint.js` (same-origin SRI is not a real control here —
+  see the threat model). **Still open (optional):** shipping the client as a
+  packaged app / browser extension for the strongest anti-tamper posture.
 
 ## How this reconciles with the in-progress hosting migration
 The migration target **changes**: not classic→hosted-classic, but **classic→E2E**

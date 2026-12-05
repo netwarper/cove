@@ -245,11 +245,19 @@
     const obj = JSON.parse(new TextDecoder().decode(bytes));
     return { dek: await aesKey(fromB64(obj.dek)), authHash: obj.authHash };
   }
+  // A device secret derived from a PIN. PINs are low-entropy, so we stretch with
+  // the full PBKDF2 cost and store a per-slot salt (non-secret). The TTL + wipe-
+  // after-N guards on the slot limit brute force; still weaker than biometric.
+  function randomSaltB64(n) { return toB64(randomBytes(n || 16)); }
+  async function deviceSecretFromPin(pin, saltB64) {
+    return toB64(await deriveMasterBits(String(pin), fromB64(saltB64), PBKDF2_ITERS));
+  }
 
   return {
     VERSION, PBKDF2_ITERS,
     createVault, unlock, unlockWithRecovery, changePassphrase, deriveAuthHash,
     deriveRecoveryAuth, recoverAndRewrap, createDeviceSlot, openDeviceSlot,
+    randomSaltB64, deviceSecretFromPin,
     encryptJSON, decryptJSON, encryptBytes, decryptBytes,
     // low-level helpers exposed for tests / callers
     _toB64: toB64, _fromB64: fromB64, _toRecoveryString: toRecoveryString, _fromRecoveryString: fromRecoveryString,
