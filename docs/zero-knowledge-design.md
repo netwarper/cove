@@ -53,6 +53,31 @@ notes / index / attachments = AES-256-GCM(DEK)  →  opaque {iv, ct} blobs
 - The **vault descriptor** (KDF params + wrapped DEK per slot) is non-secret and
   is what the server stores — and what safely lives in Google Drive.
 
+### Algorithm choice & post-quantum
+
+- **Crypto-agility.** Each vault records its suite in `kdf.hash`, and
+  `createVault`/`unlock`/`changePassphrase`/`recover`/device-slot all derive from
+  that — so suites can coexist and migrate without a flag day. The registration
+  screen offers the choice (`E2E.listSuites()`): **SHA-256** (default) or
+  **SHA-512**, both PBKDF2 + AES-256-GCM, both Web-Crypto-native (zero deps). The
+  prelogin response carries the hash so the login `authHash` derivation matches;
+  the recovery slot uses a **fixed** hash (it's reproduced from the high-entropy
+  recovery key before the client has the vault). Legacy vaults with no `kdf.hash`
+  default to SHA-256 unchanged. (Minor caveat: a non-default-suite account is
+  distinguishable at prelogin by its hash; the default suite is indistinguishable.)
+- **Post-quantum.** The data is protected **only by symmetric + hash-based**
+  primitives — AES-256-GCM, PBKDF2/HKDF/scrypt over SHA-256/512. There is **no
+  RSA/ECDH key-exchange anywhere in the data path**, so the "harvest-now,
+  decrypt-later" quantum risk that breaks public-key E2E systems does **not**
+  apply to the blobs: Grover only halves symmetric strength (AES-256 ≈ 128-bit
+  PQ), and the hashes are PQ-resistant. A dedicated PQ KEM (ML-KEM) would only be
+  needed if cross-user **sharing via public keys** were added — it isn't (multi-
+  user = independent, password-derived vaults). The non-PQ surfaces are
+  peripheral: TLS in transit (a proxy/server concern, where hybrid PQ-TLS is
+  arriving independently) and WebAuthn device unlock (ECDSA, which only gates an
+  already-trusted device and yields a symmetric secret — it doesn't guard data
+  confidentiality against a harvester).
+
 ## Auth protocol (Phase 2)
 
 No passphrase ever reaches the server.

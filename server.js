@@ -840,7 +840,7 @@ if (TLS_ENABLED) {
 function e2eSecret() { return esec.loadSecret(DATA_DIR); }
 function fakeKdf(username) {
   const mac = crypto.createHmac('sha256', e2eSecret()).update('prelogin:' + users.normUser(username)).digest();
-  return { alg: 'PBKDF2-SHA256', iters: 600000, salt: mac.slice(0, 16).toString('base64') };
+  return { alg: 'PBKDF2-SHA256', iters: 600000, salt: mac.slice(0, 16).toString('base64'), hash: 'SHA-256' };
 }
 function e2eTarget(username) {
   const u = users.findUser(DATA_DIR, username);
@@ -891,7 +891,7 @@ async function handleE2E(req, res, pathname, query) {
     const body = await readBody(req);
     const target = e2eTarget(body.username);
     const kdf = (target && zkvault.kdf(target.dir)) || fakeKdf(body.username);
-    return sendJSON(res, 200, { kdf: { iters: kdf.iters, salt: kdf.salt } });
+    return sendJSON(res, 200, { kdf: { iters: kdf.iters, salt: kdf.salt, hash: kdf.hash || 'SHA-256' } });
   }
 
   // register: create the account + store the client-produced vault descriptor.

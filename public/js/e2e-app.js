@@ -211,6 +211,15 @@
     $('confirmPass').classList.toggle('hidden', !reg);
     var needInvite = reg && !firstRun && state.registration === 'invite';
     $('inviteCode').classList.toggle('hidden', !needInvite);
+    // Algorithm choice (shown only when creating an account). AES-256-GCM is
+    // constant (already post-quantum-sound); the hash suite is the agile knob.
+    var sel = $('suiteSel');
+    if (sel && !sel.dataset.filled) {
+      (E2E.listSuites ? E2E.listSuites() : []).forEach(function (s) { var o = document.createElement('option'); o.value = s.id; o.textContent = s.label; if (s.default) o.selected = true; sel.appendChild(o); });
+      sel.dataset.filled = '1';
+    }
+    $('suiteSel').classList.toggle('hidden', !reg);
+    $('suiteLabel').classList.toggle('hidden', !reg);
     $('authSubmit').textContent = reg ? 'Create account' : 'Sign in';
     var canToggle = !offline && !firstRun && (state.registration === 'open' || state.registration === 'invite');
     $('toggleMode').classList.toggle('hidden', !canToggle);
@@ -240,7 +249,7 @@
       if (reg) {
         if (pass.length < 8) throw new Error('Passphrase must be at least 8 characters.');
         if (pass !== $('confirmPass').value) throw new Error('Passphrases do not match.');
-        var made = await E2E.createVault(pass);
+        var made = await E2E.createVault(pass, { hash: ($('suiteSel') && $('suiteSel').value) || undefined });
         var rr = must(await req('POST', '/api/e2e/register', { username: username, vault: made.vault, authHash: made.authHash, recoveryAuthHash: made.recoveryAuthHash, invite: $('inviteCode').value.trim() }));
         state.csrf = rr.csrf; state.dek = made.dek; state.authHash = made.authHash; state.username = username;
         initCache(username); await Cache.saveVault(state.kv, made.vault); // cache the (non-secret) descriptor for offline unlock

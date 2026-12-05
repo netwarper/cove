@@ -124,5 +124,36 @@ const t = harness('e2e-crypto');
   t.ok(wrongPin, 'a wrong PIN cannot open the slot');
   t.ok((await E2E.deviceSecretFromPin('13579', pinSalt)) !== (await E2E.deviceSecretFromPin('13579', E2E.randomSaltB64())), 'the per-slot salt makes the PIN secret unique');
 
+  // --- crypto agility: a SHA-512-suite vault through the full lifecycle ---
+  t.ok(E2E.listSuites().length >= 2 && E2E.DEFAULT_HASH === 'SHA-256', 'suites listed; default is SHA-256');
+  const v512 = await E2E.createVault('another passphrase', { hash: 'SHA-512' });
+  t.eq(v512.vault.kdf.hash, 'SHA-512', 'a stronger-suite vault records its hash');
+  t.eq(v512.vault.kdf.alg, 'PBKDF2-SHA512', 'alg name reflects the suite');
+  const b512 = await E2E.encryptJSON(v512.dek, { ok: 512 });
+  // unlock() must pick the suite from the descriptor
+  const u512 = await E2E.unlock(v512.vault, 'another passphrase');
+  t.eq((await E2E.decryptJSON(u512.dek, b512)).ok, 512, 'a SHA-512 vault unlocks via the suite in its descriptor');
+  t.eq(u512.authHash, v512.authHash, 'unlock authHash matches creation for the SHA-512 suite');
+  // login path: deriveAuthHash must honor the suite hash from prelogin
+  t.eq(await E2E.deriveAuthHash('another passphrase', v512.vault.kdf), v512.authHash, 'deriveAuthHash honors the suite hash (login works)');
+  // wrong hash → wrong authHash (proves the suite actually changes derivation)
+  t.ok((await E2E.deriveAuthHash('another passphrase', { salt: v512.vault.kdf.salt, iters: v512.vault.kdf.iters, hash: 'SHA-256' })) !== v512.authHash, 'the wrong suite hash yields a different authHash');
+  // change-passphrase keeps the suite
+  const ch512 = await E2E.changePassphrase(v512.vault, 'another passphrase', 'new 512 passphrase');
+  t.eq(ch512.vault.kdf.hash, 'SHA-512', 'changePassphrase preserves the suite');
+  t.ok(!!(await E2E.decryptJSON((await E2E.unlock(ch512.vault, 'new 512 passphrase')).dek, b512)), 'the re-wrapped SHA-512 vault still unlocks');
+  // recovery works across the suite (recovery slot is suite-independent)
+  const rr512 = await E2E.recoverAndRewrap(v512.vault, v512.recoveryKey, 'recovered 512 pass');
+  t.eq(rr512.vault.kdf.hash, 'SHA-512', 'recovery keeps the suite');
+  t.ok(!!(await E2E.decryptJSON((await E2E.unlock(rr512.vault, 'recovered 512 pass')).dek, b512)), 'the recovered SHA-512 vault unlocks');
+  // a device slot works on a SHA-512 vault
+  const dsSecret = E2E._toB64(new Uint8Array(32).fill(9));
+  const ds512 = await E2E.createDeviceSlot(v512.vault, 'another passphrase', dsSecret);
+  t.ok(!!(await E2E.decryptJSON((await E2E.openDeviceSlot(ds512, dsSecret)).dek, b512)), 'a device slot unlocks a SHA-512 vault');
+
+  // --- backward compatibility: a legacy descriptor with NO kdf.hash → SHA-256 ---
+  const legacy = { v: 1, kdf: { alg: 'PBKDF2-SHA256', iters: made.vault.kdf.iters, salt: made.vault.kdf.salt }, slots: made.vault.slots };
+  t.ok(!!(await E2E.decryptJSON((await E2E.unlock(legacy, PASS)).dek, blob)), 'a legacy vault with no kdf.hash still unlocks (defaults to SHA-256)');
+
   return t.done();
 })().catch((e) => { t.ok(false, 'unexpected exception: ' + e.stack); t.done(); });

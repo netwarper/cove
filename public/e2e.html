@@ -111,6 +111,8 @@
         <input id="passphrase" type="password" autocomplete="current-password" required>
         <input id="confirmPass" type="password" placeholder="Confirm passphrase" autocomplete="new-password" class="hidden" style="margin-top:8px">
         <input id="inviteCode" placeholder="Invite code" autocapitalize="none" spellcheck="false" class="hidden" style="margin-top:8px">
+        <label for="suiteSel" id="suiteLabel" class="hidden">Encryption</label>
+        <select id="suiteSel" class="hidden" style="width:100%;padding:9px 10px;border:1px solid var(--border);border-radius:8px;background:var(--panel2);color:var(--ink)"></select>
         <div class="err" id="authErr"></div>
         <button type="submit" class="primary" id="authSubmit">Sign in</button>
       </form>

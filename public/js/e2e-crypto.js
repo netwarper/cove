@@ -47,6 +47,26 @@
   const DEK_LEN = 32; // AES-256
   const RECOVERY_LEN = 20; // 160 bits of recovery entropy
 
+  // Crypto-agility: a vault records which hash its passphrase KDF + key-split use
+  // (AES-256-GCM is constant and already post-quantum-sound; the hash is the one
+  // agile knob here). Legacy vaults have no `kdf.hash` → SHA-256, unchanged.
+  // The RECOVERY slot is keyed by a high-entropy recovery key, so it uses a FIXED
+  // hash independent of the suite (the client proves recovery before it has the
+  // vault, so it can't know the suite at that point).
+  const SUITES = { 'SHA-256': true, 'SHA-512': true };
+  const DEFAULT_HASH = 'SHA-256';
+  const RECOVERY_HASH = 'SHA-256';
+  function suiteHash(h) { return SUITES[h] ? h : DEFAULT_HASH; }
+  function hashOf(vault) { return suiteHash(vault && vault.kdf && vault.kdf.hash); }
+  // The algorithm suites a new vault can be created with (all Web-Crypto-native,
+  // zero-dependency; AES-256-GCM is constant and already post-quantum-sound).
+  function listSuites() {
+    return [
+      { id: 'SHA-256', label: 'Standard — PBKDF2-SHA-256 · AES-256-GCM', default: true },
+      { id: 'SHA-512', label: 'Stronger hash — PBKDF2-SHA-512 · AES-256-GCM' },
+    ];
+  }
+
   // ---- small encoders (Buffer under Node, btoa/atob in the browser) ----
   const utf8 = (s) => new TextEncoder().encode(String(s));
   function toB64(bytes) {
@@ -86,22 +106,23 @@
   }
 
   // ---- key derivation ----
-  async function deriveMasterBits(passphrase, salt, iters) {
+  async function deriveMasterBits(passphrase, salt, iters, hash) {
     const base = await subtle.importKey('raw', utf8(passphrase), 'PBKDF2', false, ['deriveBits']);
-    const bits = await subtle.deriveBits({ name: 'PBKDF2', salt, iterations: iters, hash: 'SHA-256' }, base, 256);
+    const bits = await subtle.deriveBits({ name: 'PBKDF2', salt, iterations: iters, hash: suiteHash(hash) }, base, 256);
     return new Uint8Array(bits);
   }
-  async function hkdf(ikm, info, length) {
+  async function hkdf(ikm, info, length, hash) {
     const base = await subtle.importKey('raw', ikm, 'HKDF', false, ['deriveBits']);
-    const bits = await subtle.deriveBits({ name: 'HKDF', hash: 'SHA-256', salt: new Uint8Array(0), info: utf8(info) }, base, (length || 32) * 8);
+    const bits = await subtle.deriveBits({ name: 'HKDF', hash: suiteHash(hash), salt: new Uint8Array(0), info: utf8(info) }, base, (length || 32) * 8);
     return new Uint8Array(bits);
   }
   async function aesKey(raw) { return subtle.importKey('raw', raw, { name: 'AES-GCM' }, false, ['encrypt', 'decrypt']); }
 
-  // encKey (wraps the DEK) + authHash (server login credential) from a secret.
-  async function splitMaster(masterBits) {
-    const encRaw = await hkdf(masterBits, 'cove/enc/v1', 32);
-    const authRaw = await hkdf(masterBits, 'cove/auth/v1', 32);
+  // encKey (wraps the DEK) + authHash (server login credential) from a secret,
+  // using the suite's hash so both sides derive the same values.
+  async function splitMaster(masterBits, hash) {
+    const encRaw = await hkdf(masterBits, 'cove/enc/v1', 32, hash);
+    const authRaw = await hkdf(masterBits, 'cove/auth/v1', 32, hash);
     return { encKey: await aesKey(encRaw), authHash: toB64(authRaw) };
   }
 
@@ -121,23 +142,26 @@
   // ---- vault lifecycle ----
   // A vault descriptor is non-secret: KDF params + the DEK wrapped once per key
   // slot. It's safe to hand to the server (and thus to store in Google Drive).
-  async function createVault(passphrase) {
+  function algName(hash) { return 'PBKDF2-' + String(hash).replace('SHA-', 'SHA'); } // SHA-256 → PBKDF2-SHA256
+  async function createVault(passphrase, opts) {
+    const hash = suiteHash(opts && opts.hash); // SHA-256 (default) or SHA-512
     const salt = randomBytes(SALT_LEN);
-    const master = await deriveMasterBits(passphrase, salt, PBKDF2_ITERS);
-    const { encKey, authHash } = await splitMaster(master);
+    const master = await deriveMasterBits(passphrase, salt, PBKDF2_ITERS, hash);
+    const { encKey, authHash } = await splitMaster(master, hash);
     const dekRaw = randomBytes(DEK_LEN);
     const dek = await aesKey(dekRaw);
 
+    // The recovery slot + credential use a FIXED hash (not the suite's): the
+    // client must reproduce them from the recovery key alone, before it has the
+    // vault, so it can't know the suite at that point. A recovery key is high-
+    // entropy, so the hash choice there is not security-relevant.
     const recoveryBytes = randomBytes(RECOVERY_LEN);
-    const recKey = await aesKey(await hkdf(recoveryBytes, 'cove/recovery/v1', 32));
-    // A separate credential derived from the recovery key so the server can gate
-    // release of the vault descriptor during recovery, without ever seeing the
-    // recovery key or being able to decrypt anything.
-    const recoveryAuthHash = toB64(await hkdf(recoveryBytes, 'cove/recovery-auth/v1', 32));
+    const recKey = await aesKey(await hkdf(recoveryBytes, 'cove/recovery/v1', 32, RECOVERY_HASH));
+    const recoveryAuthHash = toB64(await hkdf(recoveryBytes, 'cove/recovery-auth/v1', 32, RECOVERY_HASH));
 
     const vault = {
       v: VERSION,
-      kdf: { alg: 'PBKDF2-SHA256', iters: PBKDF2_ITERS, salt: toB64(salt) },
+      kdf: { alg: algName(hash), iters: PBKDF2_ITERS, salt: toB64(salt), hash: hash },
       slots: {
         pass: await encryptBytes(encKey, dekRaw),
         recovery: await encryptBytes(recKey, dekRaw),
@@ -147,41 +171,44 @@
   }
 
   // The recovery credential for the server, derived from a recovery key the user
-  // typed (the recovery counterpart of deriveAuthHash).
+  // typed (the recovery counterpart of deriveAuthHash). Fixed hash, suite-independent.
   async function deriveRecoveryAuth(recoveryKey) {
-    return toB64(await hkdf(fromRecoveryString(recoveryKey), 'cove/recovery-auth/v1', 32));
+    return toB64(await hkdf(fromRecoveryString(recoveryKey), 'cove/recovery-auth/v1', 32, RECOVERY_HASH));
   }
 
   // Forgot-passphrase recovery: unwrap the DEK via the recovery slot, then
-  // re-wrap it under a NEW passphrase (new salt + authHash). Data is untouched;
-  // the recovery slot is preserved so the same recovery key keeps working.
+  // re-wrap it under a NEW passphrase (new salt + authHash), keeping the vault's
+  // existing suite. Data is untouched; the recovery slot is preserved.
   async function recoverAndRewrap(vault, recoveryKey, newPassphrase) {
-    const recKey = await aesKey(await hkdf(fromRecoveryString(recoveryKey), 'cove/recovery/v1', 32));
+    const hash = hashOf(vault);
+    const recKey = await aesKey(await hkdf(fromRecoveryString(recoveryKey), 'cove/recovery/v1', 32, RECOVERY_HASH));
     let dekRaw;
     try { dekRaw = await decryptBytes(recKey, vault.slots.recovery); }
     catch (_e) { throw new Error('invalid recovery key'); }
     const newSalt = randomBytes(SALT_LEN);
-    const { encKey, authHash } = await splitMaster(await deriveMasterBits(newPassphrase, newSalt, PBKDF2_ITERS));
+    const { encKey, authHash } = await splitMaster(await deriveMasterBits(newPassphrase, newSalt, PBKDF2_ITERS, hash), hash);
     const next = {
       v: VERSION,
-      kdf: { alg: 'PBKDF2-SHA256', iters: PBKDF2_ITERS, salt: toB64(newSalt) },
+      kdf: { alg: algName(hash), iters: PBKDF2_ITERS, salt: toB64(newSalt), hash: hash },
       slots: Object.assign({}, vault.slots, { pass: await encryptBytes(encKey, dekRaw) }),
     };
     return { vault: next, authHash, dek: await aesKey(dekRaw) };
   }
 
   // Compute just the server login credential from a passphrase + the KDF params
-  // a prelogin step handed back — so the client can log in before it has the
-  // vault descriptor. Matches the authHash that unlock() derives.
+  // a prelogin step handed back (now including the suite hash) — so the client can
+  // log in before it has the vault descriptor. Matches the authHash unlock() derives.
   async function deriveAuthHash(passphrase, kdf) {
-    const master = await deriveMasterBits(passphrase, fromB64(kdf.salt), kdf.iters || PBKDF2_ITERS);
-    return (await splitMaster(master)).authHash;
+    const hash = suiteHash(kdf && kdf.hash);
+    const master = await deriveMasterBits(passphrase, fromB64(kdf.salt), (kdf && kdf.iters) || PBKDF2_ITERS, hash);
+    return (await splitMaster(master, hash)).authHash;
   }
 
   async function unlock(vault, passphrase) {
+    const hash = hashOf(vault);
     const salt = fromB64(vault.kdf.salt);
-    const master = await deriveMasterBits(passphrase, salt, vault.kdf.iters || PBKDF2_ITERS);
-    const { encKey, authHash } = await splitMaster(master);
+    const master = await deriveMasterBits(passphrase, salt, vault.kdf.iters || PBKDF2_ITERS, hash);
+    const { encKey, authHash } = await splitMaster(master, hash);
     let dekRaw;
     try { dekRaw = await decryptBytes(encKey, vault.slots.pass); }
     catch (_e) { throw new Error('incorrect passphrase'); } // GCM auth failure = wrong key
@@ -189,7 +216,7 @@
   }
 
   async function unlockWithRecovery(vault, recoveryKey) {
-    const recKey = await aesKey(await hkdf(fromRecoveryString(recoveryKey), 'cove/recovery/v1', 32));
+    const recKey = await aesKey(await hkdf(fromRecoveryString(recoveryKey), 'cove/recovery/v1', 32, RECOVERY_HASH));
     let dekRaw;
     try { dekRaw = await decryptBytes(recKey, vault.slots.recovery); }
     catch (_e) { throw new Error('invalid recovery key'); }
@@ -200,20 +227,21 @@
   // Needs the current DEK's raw bytes, so it takes the recovery key or re-derives
   // via unlock; here we accept the raw DEK recovered from an unlocked slot.
   async function changePassphrase(vault, currentPassphrase, newPassphrase) {
+    const hash = hashOf(vault); // keep the vault's suite across the change
     // recover dekRaw via the current passphrase
     const salt = fromB64(vault.kdf.salt);
-    const curMaster = await deriveMasterBits(currentPassphrase, salt, vault.kdf.iters || PBKDF2_ITERS);
-    const { encKey: curEnc } = await splitMaster(curMaster);
+    const curMaster = await deriveMasterBits(currentPassphrase, salt, vault.kdf.iters || PBKDF2_ITERS, hash);
+    const { encKey: curEnc } = await splitMaster(curMaster, hash);
     let dekRaw;
     try { dekRaw = await decryptBytes(curEnc, vault.slots.pass); }
     catch (_e) { throw new Error('current passphrase is incorrect'); }
     // new salt + new wrap + new authHash
     const newSalt = randomBytes(SALT_LEN);
-    const newMaster = await deriveMasterBits(newPassphrase, newSalt, PBKDF2_ITERS);
-    const { encKey: newEnc, authHash } = await splitMaster(newMaster);
+    const newMaster = await deriveMasterBits(newPassphrase, newSalt, PBKDF2_ITERS, hash);
+    const { encKey: newEnc, authHash } = await splitMaster(newMaster, hash);
     const next = {
       v: VERSION,
-      kdf: { alg: 'PBKDF2-SHA256', iters: PBKDF2_ITERS, salt: toB64(newSalt) },
+      kdf: { alg: algName(hash), iters: PBKDF2_ITERS, salt: toB64(newSalt), hash: hash },
       slots: Object.assign({}, vault.slots, { pass: await encryptBytes(newEnc, dekRaw) }),
     };
     return { vault: next, authHash };
@@ -227,9 +255,10 @@
   // the DEK), so enrollment re-verifies identity. Keeping authHash here lets a
   // biometric-only unlock still re-establish a server session to sync.
   async function createDeviceSlot(vault, passphrase, deviceSecretB64) {
+    const hash = hashOf(vault);
     const salt = fromB64(vault.kdf.salt);
-    const master = await deriveMasterBits(passphrase, salt, vault.kdf.iters || PBKDF2_ITERS);
-    const split = await splitMaster(master);
+    const master = await deriveMasterBits(passphrase, salt, vault.kdf.iters || PBKDF2_ITERS, hash);
+    const split = await splitMaster(master, hash);
     let dekRaw;
     try { dekRaw = await decryptBytes(split.encKey, vault.slots.pass); }
     catch (_e) { throw new Error('incorrect passphrase'); }
@@ -257,7 +286,7 @@
     VERSION, PBKDF2_ITERS,
     createVault, unlock, unlockWithRecovery, changePassphrase, deriveAuthHash,
     deriveRecoveryAuth, recoverAndRewrap, createDeviceSlot, openDeviceSlot,
-    randomSaltB64, deviceSecretFromPin,
+    randomSaltB64, deviceSecretFromPin, listSuites, DEFAULT_HASH,
     encryptJSON, decryptJSON, encryptBytes, decryptBytes,
     // low-level helpers exposed for tests / callers
     _toB64: toB64, _fromB64: fromB64, _toRecoveryString: toRecoveryString, _fromRecoveryString: fromRecoveryString,
