@@ -30,36 +30,61 @@ Then pick your move:
 
 | You want to… | Go to |
 |---|---|
-| Put a local / Drive-synced **classic** vault on an always-on **server** (yourself, or shared with others) | [§ A](#a-classic-local-or-drive-install--hosted-server) |
+| Put a local / Drive-synced **classic** vault on an always-on **server** (yourself, or shared with others) | [§ A](#a-classic-desktop-install--hosted-server) |
 | Switch from **classic** to the **zero-knowledge** build | [§ B](#b-classic--zero-knowledge-e2e) |
 | Move a **zero-knowledge** instance to a new host, or change where it keeps blobs | [§ C](#c-moving-or-re-homing-a-zero-knowledge-instance) |
 | Just keep good **backups** | [§ D](#d-backups) |
 
 ---
 
-## A. Classic local (or Drive) install → hosted server
+## A. Classic desktop install → hosted server
 
-This is the common one and it's fully scripted. You're copying the vault to a box
+This is the common one and it's fully scripted. You're moving the vault to a box
 that's always on, so one URL works from any device while the data stays encrypted
-exactly as it was.
+exactly as it was — **same passphrase, nothing re-encrypted.** It works the same
+whether your desktop `DATA_DIR` is a plain local folder or a Google-Drive/Dropbox/
+Box-synced one — the helper takes any folder (the "`-from-drive`" in its name is
+just history).
 
 **One command** (stages a clean copy without the transient files, then registers
 it as a multi-user account — the first account imported becomes the admin):
 
 ```sh
+# point --from at your desktop's data folder (plain local path is fine):
 scripts/migrate-from-drive.sh \
-  --from "/path/to/Google Drive/Cove" \
+  --from "/path/to/your/Cove/data" \
   --user me --base /var/lib/cove --admin
 ```
 
 Then start the server with `MULTIUSER=1` and sign in as that username with your
-original passphrase. Everyone else registers their own, separately-encrypted
-account.
+**original passphrase**. Everyone else registers their own, separately-encrypted
+account. (Verified end-to-end: a desktop vault imported this way is created as the
+admin account and unlocks with the original passphrase, workspaces and notes
+intact.)
 
 Prefer to keep it a **single vault** (just you, no accounts)? Copy the folder and
 point the server at it — no import step. Both variants, the exact `rsync` exclude
 list, the two-writers safety notes, and how to actually run the server over TLS
 or behind a reverse proxy are in **[`server-hosting.md` § 3](server-hosting.md)**.
+
+### Prefer to export/import a backup bundle instead of copying the folder?
+
+If you'd rather move an **encrypted backup bundle** than the data directory (e.g.
+the desktop and server have no shared filesystem), Cove's bundle is the same
+ciphertext as the vault:
+
+- **On the desktop:** ⋮ menu → *Backup / offline viewer* → **Export** an encrypted
+  backup (`.json`). It's ciphertext — safe to email/transfer; no passphrase needed
+  to produce it. (Or grab the rolling bundle from `AUTO_BACKUP_DIR` if you set one.)
+- **Into a single-vault hosted instance:** stand it up empty, open it, and use the
+  in-app **restore into an empty vault**, then unlock with your original passphrase.
+- **Into a multi-user hosted instance:** the in-app restore is single-user only, so
+  instead unpack the bundle to a folder and import it with the helper above (point
+  `--from` at the unpacked folder). A bundle is just `vault.json` + the `.enc`
+  files, so unpacking is: write each `files[path]` entry (base64-decoded) back to
+  its path.
+
+Either way the result is identical to the folder copy — same vault, same passphrase.
 
 ---
 
@@ -195,7 +220,7 @@ plus your recovery key, which is the real backup of *access*.
 ## See also
 
 - [`server-hosting.md`](server-hosting.md) — running a server (TLS, reverse
-  proxy, multi-user), and the full detail for [§ A](#a-classic-local-or-drive-install--hosted-server).
+  proxy, multi-user), and the full detail for [§ A](#a-classic-desktop-install--hosted-server).
 - [`zero-knowledge-design.md`](zero-knowledge-design.md) — how the E2E build works
   and what each storage mode means.
 - [`google-drive-setup.md`](google-drive-setup.md) — creating the Google OAuth
